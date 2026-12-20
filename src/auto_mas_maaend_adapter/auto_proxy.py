@@ -2475,6 +2475,7 @@ class AutoProxyTask(AutoProxyWorker):
             menu = "Target" if target_weapons else "Location"
         root_path = self._maaend_root_path()
 
+        native_menu = option_values.get("AutoEssenceMenu")
         has_menu = self._maaend_task_option_supported("AutoEssence", "AutoEssenceMenu")
         if has_menu:
             option_values["AutoEssenceMenu"] = {
@@ -2575,6 +2576,19 @@ class AutoProxyTask(AutoProxyWorker):
                     "type": "select",
                     "caseName": location,
                 }
+                # 3.5 中随机领取和指定地点用不同的券开关；只继承原生明确关闭的意图。
+                ticket = f"AutoEssenceUseEngraveTicket_{location}"
+                obtain = option_values.get("AutoEssenceObtainMode")
+                if (
+                    ticket not in option_values
+                    and native_menu == {"type": "select", "caseName": "Random"}
+                    and isinstance(obtain, dict)
+                    and obtain.get("caseName") in ("ObtainScaling1", "ObtainScaling2")
+                    and option_values.get("AutoEssenceDoOverride")
+                    == {"type": "switch", "value": False}
+                    and self._maaend_task_option_supported("AutoEssence", ticket)
+                ):
+                    option_values[ticket] = {"type": "switch", "value": False}
         elif self._maaend_task_option_supported(
             "AutoEssence", "AutoEssenceChooseLocation"
         ):
