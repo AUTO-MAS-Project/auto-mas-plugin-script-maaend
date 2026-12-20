@@ -814,12 +814,26 @@ async def test_stage_queue_keeps_each_task_independent(
     assert native_path.read_bytes() == original_native
 
 
-@pytest.mark.parametrize("saved_ticket", [None, True, False])
+@pytest.mark.parametrize(
+    ("location", "default_location", "saved_ticket"),
+    [
+        ("WLSwordVaultDale", "VFTheHub", None),
+        ("WLSwordVaultDale", "VFTheHub", True),
+        ("WLSwordVaultDale", "VFTheHub", False),
+        ("", "VFTheHub", None),
+        ("", "WLSwordVaultDale", None),
+        ("", "WLSwordVaultDale", True),
+        ("", None, None),
+    ],
+)
 async def test_fixed_location_keeps_native_ticket_choice(
-    installation, runtime, saved_ticket
+    installation, runtime, location, default_location, saved_ticket
 ):
-    location = "WLSwordVaultDale"
-    ticket = f"AutoEssenceUseEngraveTicket_{location}"
+    tickets = {
+        name: f"AutoEssenceUseEngraveTicket_{name}"
+        for name in ("VFTheHub", "WLSwordVaultDale")
+    }
+    ticket = tickets.get(location or default_location)
     runner = await _build_task(
         installation,
         [
@@ -841,13 +855,22 @@ async def test_fixed_location_keeps_native_ticket_choice(
     interface = json.loads(path.read_text())
     interface["import"].append("AutoEssence.json")
     _write_json(path, interface)
+    select_location = {
+        "type": "select",
+        "cases": [{"name": name, "option": [key]} for name, key in tickets.items()],
+    }
+    if default_location is not None:
+        select_location["default_case"] = default_location
     _write_json(
         installation / "AutoEssence.json",
         {
             "option": {
                 "AutoEssenceMenu": {"type": "select"},
-                "AutoEssenceSelectLocation": {"type": "select"},
-                ticket: {"type": "switch", "default_case": "Yes"},
+                "AutoEssenceSelectLocation": select_location,
+                **{
+                    key: {"type": "switch", "default_case": "Yes"}
+                    for key in tickets.values()
+                },
             }
         },
     )
@@ -873,11 +896,14 @@ async def test_fixed_location_keeps_native_ticket_choice(
     [active] = [
         t for run in runtime.launches for t in run if t["taskName"] == "AutoEssence"
     ]
-    assert active["optionValues"]["AutoEssenceSelectLocation"]["caseName"] == location
-    assert active["optionValues"][ticket] == {
-        "type": "switch",
-        "value": saved_ticket is True,
-    }
+    options = active["optionValues"]
+    if location:
+        assert options["AutoEssenceSelectLocation"]["caseName"] == location
+    else:
+        assert "AutoEssenceSelectLocation" not in options
+    assert {key: options[key] for key in tickets.values() if key in options} == (
+        {ticket: {"type": "switch", "value": saved_ticket is True}} if ticket else {}
+    )
     assert json.loads(saved.read_text()) == queue
 
 
