@@ -42,6 +42,7 @@ from fastapi import APIRouter
 from .api import router as maaend_router
 from .config import MaaEndConfig, MaaEndPlanConfig, MaaEndUserConfig
 from .config_service import MaaEndConfigService
+from .device_import import import_saved_device
 from .expander import MaaEndExpander
 from .panel_api import PLUGIN_ID
 from .panel_api import router as panel_router
@@ -139,6 +140,18 @@ class Plugin(ScriptAdapterPlugin):
         def schedule(script: MaaEndConfig) -> None:
             if not script.deleted:
                 service.schedule_preload(script, background_tasks=self.background_tasks)
+                schedule_import(script)
+
+        def schedule_import(script: MaaEndConfig) -> None:
+            self.background_tasks.spawn(
+                partial(import_saved_device, script), retain_result=False
+            )
+
+        def on_games(_sender, _event) -> None:
+            # 游戏适配可能晚于本插件装载，条目到位后再匹配一次。
+            for script in Config.ScriptConfig.values():
+                if isinstance(script, MaaEndConfig):
+                    config_manager.on_commit(partial(schedule_import, script))
 
         def on_collection(sender, event) -> None:
             if isinstance(event.entry, MaaEndConfig):
@@ -158,11 +171,15 @@ class Plugin(ScriptAdapterPlugin):
         Config.ScriptConfig.connect(on_collection, phase="both", kind="add")
         Config.ScriptConfig.connect(on_collection, kind="reload_type")
         MaaEndConfig.connect(on_script_change, kind="set")
+        Config.GameConfig.connect(on_games, phase="runtime", kind="add")
+        Config.GameConfig.connect(on_games, kind="reload_type")
 
         def disconnect() -> None:
             Config.ScriptConfig.disconnect(on_collection, phase="both", kind="add")
             Config.ScriptConfig.disconnect(on_collection, kind="reload_type")
             MaaEndConfig.disconnect(on_script_change, kind="set")
+            Config.GameConfig.disconnect(on_games, phase="runtime", kind="add")
+            Config.GameConfig.disconnect(on_games, kind="reload_type")
 
         self._disconnect_config_signals = disconnect
 
