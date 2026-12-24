@@ -1540,3 +1540,174 @@ async def test_native_launch_keeps_upstream_path_selection(installation, monkeyp
         worker.launcher_game_setting_options["LaunchGamePCLauncherPath"]["value"]
         == "Auto"
     )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ordinary",
+        "install_success",
+        "install_failure",
+        "install_timeout",
+        "install_cancel",
+        "download",
+        "old",
+    ],
+)
+async def test_queue_end_preserves_active_mxu_install(
+    installation, runtime, monkeypatch, case
+):
+    from auto_mas_maaend_adapter import update_takeover
+
+    root = installation
+    interface_path = root / "interface.json"
+    interface = json.loads(interface_path.read_text(encoding="utf-8"))
+    interface["version"] = "v3.5.0-beta.3"
+    _write_json(interface_path, interface)
+    runner = await _build_task(
+        root, [{"Info": {"IfQuickConfig": False}} for _ in range(2)]
+    )
+    _write_queue(root, runner, ("AutoEssence",))
+    if case == "old":
+        # A prior installation-start line is outside the current offset.
+        old_log = root / "debug" / "2026-12-08-1.log"
+        old_log.parent.mkdir(exist_ok=True)
+        old_log.write_text(
+            "2026-12-08 05:36:58 INFO [App] 开始安装更新: old.zip\n", encoding="utf-8"
+        )
+    events = []
+    state = {"process": None, "installing": False}
+    loop = asyncio.get_running_loop()
+    install_observed = asyncio.Event()
+
+    def complete_install():
+        assert state["process"].returncode is None
+        if case == "install_success":
+            interface["version"] = "v3.5.0-beta.4"
+            _write_json(interface_path, interface)
+            result = "更新安装完成"
+            events.append("install_complete")
+        else:
+            result = "更新安装失败: fixture permission denied"
+            events.append("install_failure")
+        with state["log"].open("a", encoding="utf-8") as log:
+            log.write(f"2026-12-09 05:37:20 INFO [App] {result}\n")
+        state["installing"] = False
+        state["process"].returncode = 0
+        state["process"].stdout.feed_eof()
+
+    def running_mxu(executable):
+        process = state["process"]
+        if process is not None and process.returncode is None:
+            if state["installing"]:
+                events.append("observe_installing")
+                loop.call_soon_threadsafe(install_observed.set)
+                if case not in ("install_timeout", "install_cancel"):
+                    loop.call_soon_threadsafe(complete_install)
+            return [process]
+        return []
+
+    async def interrupted_update_session(**kwargs):
+        events.append("replacement_update")
+        raise update_takeover.MaaEndUpdateError("MXU 日志报告更新失败")
+
+    monkeypatch.setattr(update_takeover, "_find_executable_processes", running_mxu)
+    if case == "install_timeout":
+        monkeypatch.setattr(update_takeover, "_UPDATE_SESSION_TIMEOUT", 0.05)
+    monkeypatch.setattr(
+        update_takeover, "_run_update_session", interrupted_update_session
+    )
+    monkeypatch.setattr(
+        auto_proxy,
+        "update_maaend_after_stage",
+        update_takeover.update_maaend_after_stage,
+    )
+
+    async def stage_with_mxu_log(worker, offsets):
+        manager = worker.maaend_process_manager
+        process = SimpleNamespace(
+            returncode=None, stdout=asyncio.StreamReader(), pid=10
+        )
+        manager.launched_process = process
+        state["process"] = process
+        first = len(runtime.launches) == 1
+        state["installing"] = case.startswith("install_") and first
+        state["log"] = root / "debug" / f"2026-12-09-{len(runtime.launches)}.log"
+        state["log"].parent.mkdir(exist_ok=True)
+        records = [
+            "2026-12-09 05:36:53 INFO [App] 收到 state-changed，已刷新运行时状态, kind: tasks-completed"
+        ]
+        if state["installing"]:
+            records[:0] = [
+                "2026-12-09 04:59:29 INFO [App] 已保存待安装更新信息: v3.5.0-beta.4",
+                "2026-12-09 05:36:58 INFO [App] 开始安装更新: MaaEnd.zip",
+            ]
+        elif case == "download" and first:
+            records[:0] = ["2026-12-09 04:59:22 INFO [App] 开始下载更新: MaaEnd.zip"]
+        state["log"].write_text("\n".join(records) + "\n", encoding="utf-8")
+        for task in runtime.launches[-1]:
+            name = task["taskName"]
+            process.stdout.feed_data(f"任务开始: {name}\n任务完成: {name}\n".encode())
+
+        async def kill():
+            if process.returncode is None:
+                events.append(
+                    "killed_installing" if state["installing"] else "killed_hung"
+                )
+                process.returncode = -1
+                process.stdout.feed_eof()
+
+        manager.kill.side_effect = kill
+        await _WAIT_MAAEND_STAGE(worker, offsets)
+
+    monkeypatch.setattr(
+        auto_proxy.AutoProxyTask, "_wait_maaend_stage", stage_with_mxu_log
+    )
+    if case == "install_cancel":
+        runner.start()
+        try:
+            await asyncio.wait_for(install_observed.wait(), timeout=10)
+        finally:
+            await asyncio.wait_for(runner.stop(), timeout=5)
+    else:
+        await asyncio.wait_for(runner.run(), timeout=15)
+
+    assert "replacement_update" not in events, events
+    users = runner.script_info.user_list
+    if case == "install_cancel":
+        assert len(runtime.launches) == 1
+        assert users[0].status == "已取消"
+        assert users[1].status != "完成"
+        (update_log,) = [
+            record for record in users[0].logs.values() if record.phase == "Update"
+        ]
+        assert update_log.status == "MaaEnd 更新被中止"
+        assert events[-1] == "killed_installing", events
+        assert events[:-1] and set(events[:-1]) == {"observe_installing"}, events
+    elif case in ("install_failure", "install_timeout"):
+        assert len(runtime.launches) == 1
+        assert users[0].status == "异常"
+        assert users[1].status != "完成"
+        assert "安装状态未确认" in str(runner.error)
+        (update_log,) = [
+            record for record in users[0].logs.values() if record.phase == "Update"
+        ]
+        assert "MaaEnd 更新失败" in update_log.status
+        if case == "install_failure":
+            assert events == ["observe_installing", "install_failure"], events
+            assert "MXU 日志报告安装失败" in update_log.status
+        else:
+            assert events[-1] == "killed_installing", events
+            assert events[:-1] and set(events[:-1]) == {"observe_installing"}, events
+            assert "等待 MaaEnd 原进程完成安装超时" in update_log.status
+    else:
+        assert len(runtime.launches) == 2
+        assert [user.status for user in users] == ["完成", "完成"]
+        if case == "install_success":
+            assert events == [
+                "observe_installing",
+                "install_complete",
+                "killed_hung",
+            ], events
+        else:
+            assert events == ["killed_hung", "killed_hung"], events
