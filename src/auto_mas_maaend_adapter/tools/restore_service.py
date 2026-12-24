@@ -25,7 +25,7 @@
 
 mas 池 = 「MAS 为该账号维护的全部配置」：ConfigFile 整目录 + 覆写常规配置
 覆盖层字段侧车。MaaEnd 账号页的任务配置卡片（覆写常规配置）字段存在
-UserData.Task、运行时才覆盖进 mxu-MaaEnd.json——备份/恢复两端都带上侧车
+users.task、运行时才覆盖进 mxu-MaaEnd.json——备份/恢复两端都带上侧车
 （恢复后回填表单，对齐 ok-ww 覆盖层模式），预览与页面认知才一致。
 池恒按账号分桶（侧车是账号级的）；owner（shared=Default 共享目录、
 independent=独立目录）只决定归档/恢复目标路径，与运行下发
@@ -117,7 +117,7 @@ def _mas_owner(ctx: _utils_config_restore.RestoreContext) -> str | None:
 def _native_config_path(ctx: _utils_config_restore.RestoreContext) -> Path | None:
     """MaaEnd 安装目录 config/；未配置脚本路径返回 ``None``。"""
 
-    raw = str(ctx.script_config.Info.Path or "").strip()
+    raw = str(ctx.script_config.info.path or "").strip()
     return Path(raw) / "config" if raw else None
 
 
@@ -188,7 +188,7 @@ def _route_options(ctx: _utils_config_restore.RestoreContext) -> dict[str, tuple
     资源不可读时返回空映射（预览退化为只显示已选数量）。
     """
 
-    path = str(ctx.script_config.Info.Path or "").strip()
+    path = str(ctx.script_config.info.path or "").strip()
     if not path:
         return {}
     options = try_load_maaend_options(Path(path)) or {}

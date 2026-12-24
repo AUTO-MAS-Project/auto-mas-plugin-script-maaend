@@ -7,7 +7,7 @@ import MaaEndPlanTable from '../features/plan/MaaEndPlanTable.vue'
 import PlanDetail from '../features/plan/PlanDetail.vue'
 import type { Fields, PlanRow } from '../features/plan/plan'
 import { editorRequest, loadOptions } from '../shared/api'
-import { assertSaved, panelChanges, translate, type ConfigValue } from '../shared/fields'
+import { assertSaved, configField, taskOptions, panelChanges, translate, type ConfigValue } from '../shared/fields'
 import { daySlots, slotLabel } from '../shared/keys'
 import { useOperationStatus } from '../shared/operations'
 import type { ResourceOptions } from '../shared/options'
@@ -25,17 +25,18 @@ const optionsEmpty = computed(() => resources.value && !resources.value.crisisDr
   !resources.value.essenceLocations.length && !resources.value.essenceTargetWeaponGroups.length)
 
 const schedule = computed<PlanContext | undefined>(() => {
-  const info = config.value.Info
-  const mode = info?.Mode
+  const info = config.value.info
+  const mode = info?.mode
   if (mode !== 'ALL' && mode !== 'Weekly' && mode !== 'Rotate') return context.value
-  return { mode, rotateDays: Number(info.RotateDays ?? context.value?.rotateDays) }
+  return { mode, rotateDays: Number(info.rotate_days ?? context.value?.rotateDays) }
 })
+const slotKey = (name: string) => name.replace(/^Day(\d+)$/, 'day_$1').toLowerCase()
 const slots = computed(() => schedule.value?.mode === 'ALL' ? ['ALL'] : daySlots(schedule.value))
 const currentSlot = computed(() => {
   const saved = context.value
   if (saved?.mode !== schedule.value?.mode ||
     (saved?.mode === 'Rotate' && saved.rotateDays !== schedule.value?.rotateDays)) return
-  return saved?.currentSlot
+  return slots.value.find(slot => slotKey(slot) === saved?.currentSlot)
 })
 
 let revision = 0
@@ -54,7 +55,7 @@ function refresh() {
     }
   })
 }
-watch([() => config.value.Info?.Mode, () => config.value.Info?.RotateDays], refresh, { immediate: true })
+watch([() => config.value.info?.mode, () => config.value.info?.rotate_days], refresh, { immediate: true })
 watch(panel.configRevision, () => {
   if (!currentSlot.value && !working.value) void refresh()
 })
@@ -79,29 +80,32 @@ watch([slots, day], ([valid, selected]) => {
 }, { immediate: true })
 
 const pending = shallowReactive(new Map<string, Fields>())
-function read(slot: string, field: 'Key' | 'Overrides'): Fields {
-  const raw: unknown = pending.get(slot + field) ?? config.value[slot]?.[field]
-  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Fields : {}
+function read(slot: string, field: 'key' | 'overrides'): Fields {
+  const local = pending.get(slot + field)
+  if (local) return local
+  const raw: unknown = config.value[slotKey(slot)]?.[field]
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? taskOptions(raw as Fields) : {}
 }
 function defined(fields: Fields) {
   return Object.fromEntries(Object.entries(fields).filter(([, value]) => value != null))
 }
 const rows = computed<PlanRow[]>(() => slots.value.map(slot => {
-  const overrides = defined(read(slot, 'Overrides'))
-  return { slot, label: slotLabel(slot, t), keyData: read(slot, 'Key'), overrides, count: Object.keys(overrides).length }
+  const overrides = defined(read(slot, 'overrides'))
+  return { slot, label: slotLabel(slot, t), keyData: read(slot, 'key'), overrides, count: Object.keys(overrides).length }
 }))
 const selected = computed(() => rows.value.find(row => row.slot === day.value))
 const common = computed(() => ({
   rows: rows.value, resources: resources.value, currentSlot: currentSlot.value, disabled: disabled.value, t,
 }))
 
-function edit(group: string, field: 'Key' | 'Overrides', value: Fields) {
+function edit(group: string, field: 'key' | 'overrides', value: Fields) {
   // 整份字段提交，连续编辑时先读取尚待回读的版本。
   const id = group + field
   pending.set(id, value)
   const apply = async () => {
     try {
-      assertSaved(await panel.saveConfig(panelChanges([{ group, field, value }]), panel.editPhase))
+      const fields = Object.fromEntries(Object.entries(value).map(([name, item]) => [configField(name), item]))
+      assertSaved(await panel.saveConfig(panelChanges([{ group: slotKey(group), field, value: fields }]), panel.editPhase))
     } finally {
       if (pending.get(id) === value) pending.delete(id)
     }
@@ -109,10 +113,10 @@ function edit(group: string, field: 'Key' | 'Overrides', value: Fields) {
   return panel.editPhase ? apply().catch(report) : runOperation(apply)
 }
 function editKey(slot: string, field: string, value: ConfigValue) {
-  return edit(slot, 'Key', buildPlanKey(read(slot, 'Key'), { [field]: value }))
+  return edit(slot, 'key', buildPlanKey(read(slot, 'key'), { [field]: value }))
 }
 function override(slot: string, patch: Fields | null) {
-  return edit(slot, 'Overrides', patch ? defined({ ...read(slot, 'Overrides'), ...patch }) : {})
+  return edit(slot, 'overrides', patch ? defined({ ...read(slot, 'overrides'), ...patch }) : {})
 }
 </script>
 

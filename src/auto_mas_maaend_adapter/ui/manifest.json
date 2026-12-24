@@ -1,11 +1,11 @@
 {
   "manifestVersion": 1,
   "pages": {
-    "script": {
+    "game": {
       "web": {
-        "entry": "script.js",
+        "entry": "game.js",
         "panelApi": 2,
-        "styles": ["script.css"]
+        "styles": ["game.css"]
       }
     },
     "user": {
@@ -24,8 +24,6 @@
     }
   },
   "bindings": [
-    { "surface": "script", "scriptType": "MaaEnd", "page": "script" },
-    { "surface": "user", "scriptType": "MaaEnd", "page": "user" },
     { "surface": "plan", "planType": "MaaEndPlanConfig", "page": "plan" }
   ]
 }

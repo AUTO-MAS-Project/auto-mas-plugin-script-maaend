@@ -400,8 +400,8 @@ def _resolve_log_bundles(
 
     installations: dict[Path, list["MaaEndConfig"]] = {}
     for script in scripts:
-        if script.Info.Path is not None:
-            installations.setdefault(script.Info.Path.resolve(), []).append(script)
+        if script.info.path is not None:
+            installations.setdefault(script.info.path.resolve(), []).append(script)
     if not installations:
         raise ValueError("请先配置 MaaEnd 安装路径")
 
@@ -410,9 +410,9 @@ def _resolve_log_bundles(
         project, _ = read_project_info(root_path)
         candidates: list[Path] = []
         for config in configs:
-            if not config.Run.IfSaveLogBundle:
+            if not config.run.if_save_log_bundle:
                 continue
-            saved_root = config.Run.LogBundlePath or Path.cwd() / "debug/maaend"
+            saved_root = config.run.log_bundle_path or Path.cwd() / "debug/maaend"
             if not saved_root.is_dir():
                 continue
             candidates.extend(

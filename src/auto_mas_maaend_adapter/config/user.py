@@ -27,6 +27,8 @@ from typing import Annotated, Any, ClassVar, Literal
 from uuid import UUID
 
 from auto_mas_core import (
+    DeclarativeBlock,
+    PluginBlock,
     TagItem,
     UiVisibility,
     UserEntry,
@@ -45,6 +47,7 @@ from auto_mas_core.host.config import (
     ref,
     trigger,
     trigger_field,
+    tz,
     virtual_field,
 )
 from auto_mas_core.host.config_types import (
@@ -55,8 +58,7 @@ from auto_mas_core.host.config_types import (
 )
 from auto_mas_core.host.models_config_queue import Webhook
 from auto_mas_core.host.models_config_shared import (
-    AccountRunFields,
-    AccountRunStatusFields,
+    ProxyStatus,
     migrate_maaend_sanity_tasks,
     none_as,
     normalize_maaend_plan_key,
@@ -64,6 +66,7 @@ from auto_mas_core.host.models_config_shared import (
 from auto_mas_core.host.utils import UTC4
 from auto_mas_core.host.utils import constants as _utils_constants
 from pydantic import Field, PrivateAttr, model_validator
+from pydantic.alias_generators import to_snake
 
 from ..resource_loader import CLOUD_WEB_CONTROLLER
 from .binding import AccountTarget
@@ -125,10 +128,10 @@ def _tag_notes(config: Any) -> dict:
 def _tag_proxy(config: Any, label: str = "日常", tz: tzinfo = UTC4) -> dict:
     """上次代理标签（默认使用东4区时间，tz 为游戏日时区），label 区分日常/任务文案。"""
     if (
-        config.Data.LastProxyDate.astimezone(tz).date() == datetime.now(tz=tz).date()
-        and config.Data.ProxyTimes > 0
+        config.data.last_proxy_date.astimezone(tz).date() == datetime.now(tz=tz).date()
+        and config.data.proxy_times > 0
     ):
-        return {"text": f"{label}：已代理{config.Data.ProxyTimes}次", "color": "green"}
+        return {"text": f"{label}：已代理{config.data.proxy_times}次", "color": "green"}
     return {"text": f"{label}：未代理", "color": "orange"}
 
 
@@ -156,6 +159,16 @@ def _tag_remained_days(config: Any) -> dict:
 
 
 class MaaEndUserConfig(UserEntry):
+    ui_blocks = (
+        PluginBlock("user", ("info", "game", "task", "action")),
+        DeclarativeBlock(("notify",)),
+    )
+
+    @ui_visibility("game.device_id")
+    def _inherited_device_visibility(self) -> UiVisibility:
+        # 账号可从继承直接改绑到另一实例，两个字段由同一笔草稿成对保存。
+        return self._game_visibility()
+
     game: Annotated[
         AccountTarget, ui(visibility=lambda entry: entry._game_visibility())
     ] = Field(default_factory=AccountTarget)
@@ -188,18 +201,30 @@ class MaaEndUserConfig(UserEntry):
 
         await import_native_config(self)
 
-    class DataFields(AccountRunFields, AccountRunStatusFields):
-        PeriodTaskRecords: JsonDictString = Field(
+    class DataFields(ConfigGroup):
+        last_proxy_date: Annotated[datetime, tz(UTC4), ui(format="date")] = Field(
+            default_factory=lambda: datetime(2000, 1, 1, tzinfo=UTC4),
+            description="上次代理日期",
+        )
+        proxy_times: Annotated[int, Field(ge=0, le=9999)] = Field(
+            default=0, description="代理次数"
+        )
+        last_proxy_status: ProxyStatus = Field(
+            default="未知", description="上次代理状态"
+        )
+        period_task_records: JsonDictString = Field(
             default_factory=lambda: "{ }",
             description="MaaEnd 每日任务完成记录，结构为 daily -> task name -> 日期",
         )
 
-    Data: DataFields = Field(default_factory=DataFields)
+    data: DataFields = Field(default_factory=DataFields)
 
     @model_validator(mode="before")
     @classmethod
     def _prepare_input(cls, value):
         """旧版同时保存了基类默认值和专项设置，读取专项实际使用的值。"""
+        if isinstance(value, dict) and ("Task" in value or "Data" in value):
+            value = cls.normalize_payload(value)
         if isinstance(value, dict) and ("Info" in value or "Notify" in value):
             value = dict(value)
             if isinstance(value.get("Info"), dict) and isinstance(
@@ -291,7 +316,7 @@ class MaaEndUserConfig(UserEntry):
                 default="Fixed",
                 allow_values=("Fixed",),
                 entry_types=(MaaEndPlanConfig,),
-                display_field="Info.Name",
+                display_field="info.name",
             ),
         ] = Field(default="Fixed", description="按日任务覆写计划表")
         sanity_mode: Annotated[
@@ -301,7 +326,7 @@ class MaaEndUserConfig(UserEntry):
                 default="Fixed",
                 allow_values=("Fixed",),
                 entry_types=(MaaEndPlanConfig,),
-                display_field="Info.Name",
+                display_field="info.name",
             ),
             legacy(group="Info", name="SanityMode"),
         ] = Field(default_factory=lambda: "Fixed", description="理智任务配置模式")
@@ -312,7 +337,7 @@ class MaaEndUserConfig(UserEntry):
                 default="Fixed",
                 allow_values=("Fixed", "Native"),
                 entry_types=(MaaEndPlanConfig,),
-                display_field="Info.Name",
+                display_field="info.name",
             ),
             legacy(group="Info", name="AutoEssenceMode"),
         ] = Field(default_factory=lambda: "Fixed", description="基质刷取配置模式")
@@ -342,156 +367,156 @@ class MaaEndUserConfig(UserEntry):
     notify: NotifyFields = Field(default_factory=NotifyFields)
 
     class TaskFields(ConfigGroup):
-        SupplyPlanLimits: JsonDictString = Field(
+        supply_plan_limits: JsonDictString = Field(
             default_factory=lambda: json.dumps(
                 _utils_constants.MAAEND_INVENTORY_TARGET_DEFAULTS
             ),
             description="上游库存目标输入值，原字段名与字符串值透传",
         )
-        ProtocolSpaceObtainModeClaim: str = Field(
+        protocol_space_obtain_mode_claim: str = Field(
             default="ObtainScaling2", description="库存任务领取方式，由 MaaEnd 声明"
         )
 
-        AutoCollectCommonRoutes: Any = Field(
+        auto_collect_common_routes: Any = Field(
             description="自动采集通用资源路线", default_factory=lambda: None
         )
 
-        AutoCollectMode: Literal["Distributed", "Concentrated"] = Field(
+        auto_collect_mode: Literal["Distributed", "Concentrated"] = Field(
             description="自动采集路线安排：分散或集中",
             default_factory=lambda: "Distributed",
         )
 
-        AutoCollectRoutes: Any = Field(
+        auto_collect_routes: Any = Field(
             description="自动采集区域资源路线", default_factory=lambda: None
         )
 
-        AutoEssenceMenu: Literal["Random", "Location", "Target"] = Field(
+        auto_essence_menu: Literal["Random", "Location", "Target"] = Field(
             description="基质刷取模式", default_factory=lambda: "Location"
         )
 
-        AutoEssenceSpecifiedLocation: str = Field(
+        auto_essence_specified_location: str = Field(
             description="基质刷取指定地点", default_factory=lambda: ""
         )
 
-        AutoEssenceTargetWeapons: list[str] = Field(
+        auto_essence_target_weapons: list[str] = Field(
             description="基质目标武器 ID 列表", default_factory=lambda: []
         )
 
-        CrisisDrills: str = Field(
+        crisis_drills: str = Field(
             description="危境预演任务，由 MaaEnd 声明",
             default="AdvancedProgression1",
             min_length=1,
         )
 
-        DailyOnceTasks: JsonListString = Field(
+        daily_once_tasks: JsonListString = Field(
             description="每日正常完成一次后当天跳过的 MaaEnd 任务名列表（JSON 字符串）",
             default_factory=lambda: "[ ]",
         )
 
-        IfAutoCollect: bool = Field(
+        if_auto_collect: bool = Field(
             description="自动采集", default_factory=lambda: True
         )
 
-        IfAutoEcoFarm: bool = Field(
+        if_auto_eco_farm: bool = Field(
             description="生态农场", default_factory=lambda: True
         )
 
-        IfAutoSell: bool = Field(
+        if_auto_sell: bool = Field(
             description="售卖弹性物资", default_factory=lambda: True
         )
 
-        IfAutoStockStaple: bool = Field(
+        if_auto_stock_staple: bool = Field(
             description="购买稳定物资", default_factory=lambda: True
         )
 
-        IfAutoStockpile: bool = Field(
+        if_auto_stockpile: bool = Field(
             description="自动囤货", default_factory=lambda: True
         )
 
-        IfAutoUseSpMedication: bool = Field(
+        if_auto_use_sp_medication: bool = Field(
             description="应急理智加强剂", default_factory=lambda: True
         )
 
-        IfCreditShoppingN2: bool = Field(
+        if_credit_shopping_n2: bool = Field(
             description="信用点购物", default_factory=lambda: True
         )
 
-        IfDailyRewards: bool = Field(
+        if_daily_rewards: bool = Field(
             description="日常奖励领取", default_factory=lambda: True
         )
 
-        IfDeliveryJobs: bool = Field(
+        if_delivery_jobs: bool = Field(
             description="转交委托", default_factory=lambda: True
         )
 
-        IfDijiangRewards: bool = Field(
+        if_dijiang_rewards: bool = Field(
             description="基建任务", default_factory=lambda: True
         )
 
-        IfEnvironmentMonitoring: bool = Field(
+        if_environment_monitoring: bool = Field(
             description="环境监测", default_factory=lambda: True
         )
 
-        IfPullCountCalculator: bool = Field(
+        if_pull_count_calculator: bool = Field(
             description="抽数计算", default_factory=lambda: False
         )
 
-        IfResourceRecycleStation: bool = Field(
+        if_resource_recycle_station: bool = Field(
             description="资源回收站", default_factory=lambda: True
         )
 
-        IfProtocolSpace: Annotated[bool, legacy(group="Task", name="IfSanity")] = Field(
+        if_protocol_space: bool = Field(
             default=True, description="协议空间（库存保持）"
         )
 
-        IfAutoEssence: bool = Field(default=False, description="基质刷取")
+        if_auto_essence: bool = Field(default=False, description="基质刷取")
 
-        IfSeizeDeliveryJobs: bool = Field(
+        if_seize_delivery_jobs: bool = Field(
             description="抢委托送货", default_factory=lambda: True
         )
 
-        IfSellProduct: bool = Field(
+        if_sell_product: bool = Field(
             description="售卖产品", default_factory=lambda: True
         )
 
-        IfTrialOfSwordmancy: bool = Field(
+        if_trial_of_swordmancy: bool = Field(
             description="选剑演武", default_factory=lambda: True
         )
 
-        IfVisitFriends: bool = Field(
+        if_visit_friends: bool = Field(
             description="拜访好友", default_factory=lambda: True
         )
 
-        OperatorProgression: Literal[
+        operator_progression: Literal[
             "OperatorEXP", "Promotions", "T-Creds", "SkillUp"
         ] = Field(description="干员养成任务", default_factory=lambda: "OperatorEXP")
 
-        RewardsSetOption: Literal["RewardsSetA", "RewardsSetB"] = Field(
+        rewards_set_option: Literal["RewardsSetA", "RewardsSetB"] = Field(
             description="奖励组选项", default_factory=lambda: "RewardsSetA"
         )
 
-        SanityTaskType: Literal[
+        sanity_task_type: Literal[
             "OperatorProgression", "WeaponProgression", "CrisisDrills", "Essence"
         ] = Field(
             description="理智任务类型", default_factory=lambda: "OperatorProgression"
         )
 
-        SeizeDeliveryJobsCommissionSource: Literal[
+        seize_delivery_jobs_commission_source: Literal[
             "Unlimited", "WulingCity", "TestArea"
         ] = Field(
             description="抢委托送货委托接收点", default_factory=lambda: "Unlimited"
         )
 
-        SeizeDeliveryJobsReward: Annotated[float, Field(ge=0, le=9999)] = Field(
+        seize_delivery_jobs_reward: Annotated[float, Field(ge=0, le=9999)] = Field(
             description="抢委托送货最低接取价格（万）",
             default_factory=lambda: 15.9,
         )
 
-        WeaponProgression: Literal["WeaponEXP", "WeaponTune"] = Field(
+        weapon_progression: Literal["WeaponEXP", "WeaponTune"] = Field(
             description="武器养成任务", default_factory=lambda: "WeaponEXP"
         )
 
-    Task: TaskFields = Field(default_factory=TaskFields)
+    task: TaskFields = Field(default_factory=TaskFields)
     custom_webhooks: Annotated[
         ConfigCollection[Webhook], legacy(group="", name="Notify_CustomWebhooks")
     ] = collection(Webhook)
@@ -506,7 +531,7 @@ class MaaEndUserConfig(UserEntry):
         script = collection.parent if collection is not None else None
         if (
             isinstance(script, MaaEndConfig)
-            and script.Game.ControllerType == CLOUD_WEB_CONTROLLER
+            and script.game_settings.controller_type == CLOUD_WEB_CONTROLLER
         ):
             return UiVisibility.HIDE
         return UiVisibility.SHOW
@@ -539,7 +564,7 @@ class MaaEndUserConfig(UserEntry):
         from .binding import filter_games
 
         return filter_games(
-            hints, self.parent.parent if self.parent is not None else None
+            hints, self.parent.parent if self.parent is not None else None, account=True
         )
 
     def get_effective_day_overrides(
@@ -561,7 +586,7 @@ class MaaEndUserConfig(UserEntry):
             return (
                 normalize_maaend_plan_key(
                     {
-                        field: getattr(self.Task, field)
+                        field: getattr(self.task, to_snake(field))
                         for field in _utils_constants.MAAEND_SANITY_TASK_FIELDS
                     }
                 ),
@@ -584,9 +609,9 @@ class MaaEndUserConfig(UserEntry):
             return normalize_maaend_plan_key(
                 {
                     "SanityTaskType": "Essence",
-                    "AutoEssenceMenu": self.Task.AutoEssenceMenu,
-                    "AutoEssenceSpecifiedLocation": self.Task.AutoEssenceSpecifiedLocation,
-                    "AutoEssenceTargetWeapons": self.Task.AutoEssenceTargetWeapons,
+                    "AutoEssenceMenu": self.task.auto_essence_menu,
+                    "AutoEssenceSpecifiedLocation": self.task.auto_essence_specified_location,
+                    "AutoEssenceTargetWeapons": self.task.auto_essence_target_weapons,
                 }
             )
         try:
@@ -601,8 +626,8 @@ class MaaEndUserConfig(UserEntry):
         tags = []
         tags.append(
             {
-                "text": f"上次：{_tag_last_status(self.Data.LastProxyStatus)}",
-                "color": "red" if self.Data.LastProxyStatus == "失败" else "green",
+                "text": f"上次：{_tag_last_status(self.data.last_proxy_status)}",
+                "color": "red" if self.data.last_proxy_status == "失败" else "green",
             }
         )
         tags.append(_tag_proxy(self))
@@ -611,7 +636,7 @@ class MaaEndUserConfig(UserEntry):
             tags.append(_tag_notes(self))
             return tags
 
-        if self.Task.IfProtocolSpace and self.info.sanity_strategy in (
+        if self.task.if_protocol_space and self.info.sanity_strategy in (
             "Native",
             "Inventory",
         ):
@@ -621,7 +646,7 @@ class MaaEndUserConfig(UserEntry):
                 else "MaaEnd 原生策略"
             )
             tags.append({"text": f"协议空间：{label}", "color": "blue"})
-        elif self.Task.IfProtocolSpace:
+        elif self.task.if_protocol_space:
             task_key, _ = self.get_effective_sanity_task_key()
             sanity_task_type = task_key["SanityTaskType"]
             if sanity_task_type != "Essence":
@@ -646,7 +671,7 @@ class MaaEndUserConfig(UserEntry):
                         else "奖励组 B"
                     )
                     tags.append({"text": f"奖励组：{label}", "color": "blue"})
-        if self.Task.IfAutoEssence:
+        if self.task.if_auto_essence:
             tags.append({"text": "基质刷取", "color": "blue"})
         tags.append(_tag_notes(self))
         return tags
@@ -671,6 +696,12 @@ class MaaEndUserConfig(UserEntry):
         task_data = data.get("Task")
         if isinstance(task_data, dict):
             _normalize_maaend_sanity_task_type(task_data)
+        for old, current in (("Task", "task"), ("Data", "data")):
+            fields = data.pop(old, None)
+            if isinstance(fields, dict):
+                target = data.setdefault(current, {})
+                for name, value in fields.items():
+                    target.setdefault(to_snake(name), value)
         return data
 
     async def _activate_from_payload(self, payload, *, regenerate_uuids=False):
@@ -698,6 +729,6 @@ class MaaEndUserConfig(UserEntry):
         if not isinstance(script, MaaEndConfig):
             return ""
         if self.info.mode == "native":
-            return str(script.Info.Path / "config") if script.Info.Path else ""
+            return str(script.info.path / "config") if script.info.path else ""
         owner = self.uid if self.info.mode == "independent" else "Default"
         return str(Config.data_path / str(script.uid) / str(owner) / "ConfigFile")

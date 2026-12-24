@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import { taskOptions, configField } from '../../shared/fields'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import { type BasicInfoExtraField, BasicInfoBlock, ConfigSourceBlock, GameBindingBlock, NotifyBlock, ScriptHooksBlock } from '@auto-mas/blocks'
+import { ConfigSourceBlock, DeclarativeGroup } from '@auto-mas/blocks'
 import { CalendarOutlined, HistoryOutlined, ImportOutlined } from '@ant-design/icons-vue'
 import { FieldLabelWithHint, SectionCard, SwitchTile } from '@auto-mas/ui'
 import MaaEndCollectSection from './MaaEndCollectSection.vue'
-import ConfigField from '../script/ConfigField.vue'
+import ConfigField from './ConfigField.vue'
+import GameManagement from '../GameManagement.vue'
 import MaaEndSanitySection from './MaaEndSanitySection.vue'
 import { taskTabSnapshots } from './taskTabSnapshots'
 import { usePanel, type PluginPanelContext } from '@auto-mas/host'
@@ -71,7 +73,7 @@ function openPlan(planId: string) {
   window.location.hash = `#/plans?planId=${encodeURIComponent(planId)}`
 }
 
-const task = computed(() => config.value.Task ?? {})
+const task = computed(() => taskOptions(config.value.task))
 const rewardField = ref<InstanceType<typeof ConfigField>>()
 const sanitySection = ref<InstanceType<typeof MaaEndSanitySection>>()
 const editor = ref<HTMLElement>()
@@ -159,38 +161,27 @@ function counter(key: string) {
   return group ? enabledCount(group.names) + ' / ' + group.names.length : ''
 }
 
-const extraFields = computed<BasicInfoExtraField[]>(() => {
-  const fields = [
-    {
-      field: 'id',
-      hint: cloudWeb.value ? undefined : t('basicAccountIdHint'),
-      placeholder: t('basicAccountIdPlaceholder'),
-      grid: { md: 8 },
-    },
-    {
-      field: 'password',
-      hint: t('basicPasswordHint'),
-      placeholder: t('basicPasswordPlaceholder'),
-      grid: { md: 8 },
-    },
-  ]
-  if (cloudWeb.value || !resources.value?.servers.length) return fields
-
-  const options = resources.value.servers
-  const saved = String(info.value.server ?? '')
-  return [
-    ...fields,
-    {
-      field: 'server',
-      type: 'select',
-      placeholder: t('basicServerPlaceholder'),
-      grid: { md: 12, startRow: true },
-      options: saved && !options.some(option => option.value === saved)
-        ? [{ value: saved, label: saved }, ...options]
-        : options,
-    },
-  ]
-})
+// 基本信息由宿主的账号预设排版。配置来源、任务和脚本钩子在各自区块显示。
+const basicFields = new Set(['name', 'enabled', 'remained_day', 'id', 'password', 'notes'])
+const basicPanel: PluginPanelContext = {
+  ...panel,
+  groups: computed(() => {
+    const declared = panel.groups.value.find(group => group.name === 'info')?.hints ?? []
+    const hints = declared.filter(hint => basicFields.has(hint.field ?? ''))
+    const server = declared.find(hint => hint.field === 'server')
+    const options = resources.value?.servers
+    if (server && !cloudWeb.value && options?.length) {
+      const saved = String(info.value.server ?? '')
+      hints.push({
+        ...server, component: 'select', span: 12,
+        options: saved && !options.some(option => option.value === saved)
+          ? [{ value: saved, label: saved }, ...options]
+          : options,
+      })
+    }
+    return [{ name: 'info', hints }]
+  }),
+}
 
 async function reload(force = false) {
   const revision = ++contextRevision
@@ -259,7 +250,7 @@ function edit(changes: Parameters<typeof panelChanges>[0]) {
 }
 
 function save(field: string, next: ConfigValue) {
-  return edit([{ group: 'Task', field, value: next }])
+  return edit([{ group: 'task', field: configField(field), value: next }])
 }
 
 function saveInfo(field: 'sanity_strategy' | 'sanity_mode' | 'auto_essence_mode' | 'task_plan', next: string) {
@@ -268,7 +259,7 @@ function saveInfo(field: 'sanity_strategy' | 'sanity_mode' | 'auto_essence_mode'
 
 /** 组总开关与组内单项共用同一份草稿。 */
 function saveGroup(names: string[], enabled: boolean) {
-  return edit(names.map(name => ({ group: 'Task', field: `If${name}`, value: enabled })))
+  return edit(names.map(name => ({ group: 'task', field: configField(`If${name}`), value: enabled })))
 }
 
 function enabledCount(names: string[]) {
@@ -288,7 +279,7 @@ function toggleDaily(name: string, checked: boolean) {
  * 同步把奖励组归位到 A，避免留下上一个任务类型的残留值。
  */
 function saveProtocol(field: string, next: ConfigValue) {
-  const changes = [{ group: 'Task', field, value: next }]
+  const changes = [{ group: 'task', field: configField(field), value: next }]
   if (
     field === 'SanityTaskType' ||
     ['OperatorProgression', 'WeaponProgression', 'CrisisDrills'].includes(field)
@@ -296,7 +287,7 @@ function saveProtocol(field: string, next: ConfigValue) {
     const type = field === 'SanityTaskType' ? String(next) : field
     const selected = field === 'SanityTaskType' ? task.value[type] : next
     if (!rewardTasks.has(String(selected))) {
-      changes.push({ group: 'Task', field: 'RewardsSetOption', value: 'RewardsSetA' })
+      changes.push({ group: 'task', field: 'rewards_set_option', value: 'RewardsSetA' })
     }
   }
   return edit(changes)
@@ -306,9 +297,9 @@ function saveProtocol(field: string, next: ConfigValue) {
 
 <template>
   <div class="maaend-page">
-    <BasicInfoBlock :panel="panel" :extra-fields="extraFields" />
+    <DeclarativeGroup :panel="basicPanel" :groups="['info']" />
 
-    <GameBindingBlock v-if="!cloudWeb" :panel="panel" />
+    <GameManagement v-if="!cloudWeb" :panel="panel" />
 
     <div class="maaend-config-source">
       <ConfigSourceBlock
@@ -445,7 +436,8 @@ function saveProtocol(field: string, next: ConfigValue) {
                     <ConfigField
                       ref="rewardField"
                       :live="Boolean(panel.editPhase)"
-                      :label="t('SeizeDeliveryJobsReward')"
+                      :label="t('SeizeDeliveryJobsReward.label')"
+                      :unit="t('SeizeDeliveryJobsReward.unit')"
                       type="number"
                       :min="0"
                       :max="9999"
@@ -492,8 +484,6 @@ function saveProtocol(field: string, next: ConfigValue) {
       </SectionCard>
     </a-form>
 
-    <ScriptHooksBlock :panel="panel" />
-    <NotifyBlock :panel="panel" />
   </div>
 </template>
 

@@ -19,9 +19,7 @@ export function editorRequest<T>(
   const path =
     active.kind === 'plan'
       ? `plan/${active.planId}`
-      : active.userId
-        ? `user/${active.scriptId}/${active.userId}`
-        : `script/${active.scriptId}`
+      : `user/${active.scriptId}/${active.userId}`
   return request<T>(panel, method, `/editor/${path}${suffix}`, body)
 }
 

@@ -36,15 +36,15 @@ def providers(monkeypatch, tmp_path):
     root.mkdir()
     (root / "interface.json").write_text('{"version": "v3.2.0"}', encoding="utf-8")
     update = SimpleNamespace(
-        TakeoverEnabled=True,
-        Channel="stable",
-        PackageMode="full",
-        MirrorChyanCDK=" fake-script ",
+        takeover_enabled=True,
+        channel="stable",
+        package_mode="full",
+        mirror_chyan_cdk=" fake-script ",
     )
     settings = SimpleNamespace(
         Update=SimpleNamespace(MirrorChyanCDK=" fake-global ", FluxdownTakeoverAll=True)
     )
-    config = SimpleNamespace(Info=SimpleNamespace(Path=root), Update=update)
+    config = SimpleNamespace(info=SimpleNamespace(path=root), program_update=update)
     monkeypatch.setattr(
         script_update, "Config", SimpleNamespace(setting=settings, proxy=None)
     )
@@ -88,7 +88,7 @@ async def test_generic_rechecks_leave_cdk_authorization_to_specialist(
     providers, script_key
 ):
     p = providers
-    p.config.Update.MirrorChyanCDK = script_key
+    p.config.program_update.mirror_chyan_cdk = script_key
     for _ in range(2):
         candidate = await script_update.check_update(p.root, p.config)
         assert candidate.source == "GitHub" and candidate.digest == DIGEST
@@ -115,7 +115,7 @@ async def test_generic_rechecks_leave_cdk_authorization_to_specialist(
 @pytest.mark.parametrize("rebuilt", [True, False])
 async def test_incremental_signs_only_for_full_fallback(providers, rebuilt):
     p = providers
-    p.config.Update.PackageMode = "incremental"
+    p.config.program_update.package_mode = "incremental"
     assert await MaaEndExpander.check_prefetch(p.config) == []
 
     async def rebuild(_, destination, *args, **kwargs):
@@ -156,7 +156,7 @@ async def test_github_prefetch_remains_for_no_cdk_and_exact_native_recovery(
         monkeypatch.setattr(script_update, "request_release_for_version", exact)
         expected_tag = "v3.3.0"
     else:
-        p.config.Update.MirrorChyanCDK = ""
+        p.config.program_update.mirror_chyan_cdk = ""
         p.settings.Update.MirrorChyanCDK = ""
         expected_tag = "v3.2.0"
 
@@ -188,7 +188,7 @@ async def test_beta_channel_recovers_after_same_version_promotion(
     providers, monkeypatch, beta_published, expected_tag
 ):
     p = providers
-    p.config.Update.Channel = "beta"
+    p.config.program_update.channel = "beta"
     monkeypatch.setattr(
         script_update, "read_install", lambda _: (Version("3.3.0"), "x86_64")
     )
@@ -299,7 +299,7 @@ async def _real_task(
     await settings.activate()
     # The sandbox root isn't a valid user-selected installation path. Only the
     # source is simulated here; the installation/access code uses a real folder.
-    object.__setattr__(entry.Info, "Path", p.root)
+    object.__setattr__(entry.info, "path", p.root)
     monkeypatch.setattr(script_update.Config, "setting", settings)
 
     task = TaskItem(info={"mode": TaskMode.AUTO_PROXY})
@@ -336,21 +336,24 @@ async def _worker_inputs(p, entry, settings, script, monkeypatch):
 
     payload = project_worker_script(entry)
     global_payload = sanitize_global_setting(settings)
-    assert "MirrorChyanCDK" not in payload["Update"]
+    assert "mirror_chyan_cdk" not in payload["program_update"]
     assert "MirrorChyanCDK" not in global_payload["Update"]
     worker_entry = MaaEndConfig.build(payload=payload)
     worker_settings = GlobalConfig.build(payload=global_payload)
     await worker_entry.activate()
     await worker_settings.activate()
-    object.__setattr__(worker_entry.Info, "Path", p.root)
+    object.__setattr__(worker_entry.info, "path", p.root)
     monkeypatch.setattr(script_update.Config, "setting", worker_settings)
     monkeypatch.setattr(expander, "is_worker", lambda: True)
-    assert worker_entry.Update.TakeoverEnabled is True
-    assert not worker_entry.Update.MirrorChyanCDK.strip()
+    assert worker_entry.program_update.takeover_enabled is True
+    assert not worker_entry.program_update.mirror_chyan_cdk.strip()
     assert not worker_settings.Update.MirrorChyanCDK.strip()
 
     task, worker_script = await mirror.restore(mirror.snapshot(script))
-    return task, MaaEndExpander(worker_script, worker_entry)
+    worker = MaaEndExpander(worker_script, worker_entry)
+    # 这里只验证安装交接，镜像测试不分配游戏设备。
+    monkeypatch.setattr(worker, "_check_game_binding", lambda: None)
+    return task, worker
 
 
 @pytest.fixture

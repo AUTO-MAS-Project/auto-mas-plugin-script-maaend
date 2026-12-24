@@ -1,3 +1,4 @@
+import { taskOptions } from '../../shared/fields'
 import type { PluginPanelConfig } from '@auto-mas/host'
 import { taskGroups } from '../../shared/options'
 
@@ -21,7 +22,7 @@ function jsonField(raw: unknown) {
 }
 
 export function taskTabSnapshots(config: PluginPanelConfig): Record<string, string> {
-  const task = config.Task ?? {}
+  const task = taskOptions(config.task)
   const info = config.info ?? {}
   const switches = (names: string[]) => JSON.stringify(names.map(name => task[`If${name}`]))
   return {

@@ -218,14 +218,14 @@ class UpdateDownload:
 def mirror_cdk(config: MaaEndConfig) -> str:
     """按托管优先、全局兜底解析 Mirror 酱凭据，不发网络请求。"""
     return (
-        config.Update.MirrorChyanCDK.strip()
+        config.program_update.mirror_chyan_cdk.strip()
         or Config.setting.Update.MirrorChyanCDK.strip()
     )
 
 
 async def check_update(root: Path, config: MaaEndConfig) -> UpdateDownload | str:
     """只读安装身份、回执及官方发行包，不申请 Mirror 酱下载授权。"""
-    channel = config.Update.Channel
+    channel = config.program_update.channel
     downloader = "fluxdown" if Config.setting.Update.FluxdownTakeoverAll else "builtin"
     original = None
     try:
@@ -315,7 +315,7 @@ async def prepare_update(
     )
     source, downloader, proxy = candidate.source, candidate.downloader, Config.proxy
     current = original[0] if original is not None else Version("0")
-    channel = config.Update.Channel
+    channel = config.program_update.channel
     # 原生升级后的恢复只接受当前版本的 GitHub 官方资产，而非通道最新包。
     cdk = "" if candidate.recover_native else mirror_cdk(config)
     # 每次独立暂存，不覆盖取消尚未确认的下载目标；恢复时也不依赖缓存内容。
@@ -325,7 +325,7 @@ async def prepare_update(
     cache.mkdir(parents=True, exist_ok=True)
     destination = Path(tempfile.mkdtemp(dir=cache, prefix="download-")) / name
     try:
-        incremental = config.Update.PackageMode == "incremental"
+        incremental = config.program_update.package_mode == "incremental"
         rebuilt = incremental and await download_incremental(
             root,
             destination,

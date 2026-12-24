@@ -27,25 +27,27 @@ def compatible(controller, game):
 
 
 def validate_device(script, account, device):
-    """按已锁定的两级配置核实本轮授权，失效绑定不能退回原生。"""
+    """按已锁定的两级配置核实本轮授权。"""
     entry = bound_game(script, account, device)
     if entry is None:
-        return
-    controller = script.Game.ControllerType
+        raise ValueError("请在账号设置中选择游戏和设备，或继承托管")
+    controller = script.game_settings.controller_type
     if not compatible(controller, entry):
         raise ValueError("所选设备与 MaaEnd 控制器不匹配")
     if controller == PC and account.info.server not in ("CN", "官服"):
         raise ValueError("鹰角启动器设备仅支持国服官服")
 
 
-def allowed(script, value):
+def allowed(script, value, *, account=False):
     if value == "-":
         return True
+    if account and str(value) == str(script.game.game_id):
+        return False
     uid = script.game.game_id if value == "@parent" else value
     if uid == "-":
         return False
     game = config_manager.get_collection("games").get(uid)
-    return compatible(script.Game.ControllerType, game)
+    return compatible(script.game_settings.controller_type, game)
 
 
 def _check_target(value, info: ValidationInfo):
@@ -55,7 +57,7 @@ def _check_target(value, info: ValidationInfo):
         script = (
             entry.parent.parent if isinstance(entry.game, AccountGameBinding) else entry
         )
-        if not allowed(script, value):
+        if not allowed(script, value, account=entry is not script):
             raise ValueError("所选游戏设备与 MaaEnd 控制器不匹配，请重新选择")
     return value
 
@@ -67,17 +69,28 @@ class ScriptTarget(GameBinding):
 class AccountTarget(AccountGameBinding):
     _check_game = field_validator("game_id")(_check_target)
 
+    @field_validator("device_id", mode="before")
+    @classmethod
+    def _inherit_device(cls, value, info: ValidationInfo):
+        # 继承是整个目标，不能把上一个独立实例一起带到托管上。
+        return "-" if info.data.get("game_id") == "@parent" else value
 
-def filter_games(hints, script):
+
+def filter_games(hints, script, *, account=False):
     if not script:
         return hints
     for hint in hints.get("game", ()):
+        if hint["field"] == "device_id":
+            # 由插件游戏区块按草稿目标加载，继承标记不传给宿主设备接口。
+            hint.pop("endpoint", None)
+            hint.pop("deps", None)
         if hint["field"] != "game_id":
             continue
         hint["options"] = [
             option
             for option in hint.get("options", ())
-            if allowed(script, option["value"])
+            if option["value"] != "-"
+            and allowed(script, option["value"], account=account)
         ]
     return hints
 
@@ -86,13 +99,13 @@ def expectation(script, binding):
     if (
         script is None
         or binding.game_id in ("-", "@parent")
-        or script.Game.ControllerType != PC
+        or script.game_settings.controller_type != PC
     ):
         return None
-    settings = script.Game
+    settings = script.game_settings
     expect = {}
-    if settings.SetResolution:
+    if settings.set_resolution:
         expect["resolution"] = {"mode": "Window", "width": 1280, "height": 720}
-    if settings.AutoHDR != "Unchanged":
-        expect["auto_hdr"] = settings.AutoHDR
+    if settings.auto_hdr != "Unchanged":
+        expect["auto_hdr"] = settings.auto_hdr
     return expect or None
