@@ -125,6 +125,7 @@ from .tools.cloud_web_log import CloudWebLoginLog
 from .tools.log_bundle import export_failure_logs
 from .tools.log_statistics import parse_maaend_failed_tasks, parse_maaend_statistics
 from .update_takeover import (
+    is_mxu_installing,
     read_new_mxu_logs,
     snapshot_mxu_logs,
     update_maaend_after_stage,
@@ -1478,9 +1479,18 @@ class AutoProxyTask(AutoProxyWorker):
                     if_stream_end=True,
                 )
             if queue_completed and process.returncode is None:
-                # 队列结束不代表成功；先解析结果，再关掉挂起进程，避免更新接管继续等它。
-                logger.warning("MaaEnd 队列已结束但进程未退出，正在中止脚本进程")
-                await self.maaend_process_manager.kill()
+                # 安装已开始时交给首阶段更新接管确认结果；其他挂起仍按原流程中止。
+                if (
+                    self.stage == self.first_run_mode
+                    and not self._cloud_web_login_required
+                    and await asyncio.to_thread(
+                        is_mxu_installing, self.maaend_root_path, log_offsets
+                    )
+                ):
+                    logger.info("MaaEnd 队列已结束，等待正在进行的更新安装")
+                else:
+                    logger.warning("MaaEnd 队列已结束但进程未退出，正在中止脚本进程")
+                    await self.maaend_process_manager.kill()
         finally:
             exit_task.cancel()
             result_task.cancel()
@@ -1579,6 +1589,8 @@ class AutoProxyTask(AutoProxyWorker):
         except Exception as error:
             self.update_failed = True
             message = f"MaaEnd 更新失败，已停止后续任务: {error}"
+            if all(self.completed_phases.values()):
+                message = f"账号游戏任务已完成；{message}"
             update_status(message)
             point(self, "script_update", state="failed", key="mxu")
             await self._drain_writes()
@@ -2364,7 +2376,9 @@ class AutoProxyTask(AutoProxyWorker):
                     and task.get("enabled")
                     and self.device
                 ):
-                    raise ValueError("绑定鹰角启动器时请停用原生 CloseGamePC 任务")
+                    # 游戏由 MAS 管理，只停用本轮运行副本里的原生关闭任务。
+                    task["enabled"] = False
+                    logger.info("已绑定鹰角启动器，本轮自动停用原生 CloseGamePC 任务")
                 if task.get("taskName") == _MAAEND_LAUNCH_GAME_PRETASK:
                     self.launcher_game_setting_options = dict(
                         task.get("optionValues") or {}
