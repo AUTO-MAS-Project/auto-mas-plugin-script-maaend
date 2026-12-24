@@ -823,6 +823,99 @@ async def test_stage_queue_keeps_each_task_independent(
     assert native_path.read_bytes() == original_native
 
 
+@pytest.mark.parametrize(
+    ("location", "default_location", "saved_ticket"),
+    [
+        ("WLSwordVaultDale", "VFTheHub", None),
+        ("WLSwordVaultDale", "VFTheHub", True),
+        ("WLSwordVaultDale", "VFTheHub", False),
+        ("", "VFTheHub", None),
+        ("", "WLSwordVaultDale", None),
+        ("", "WLSwordVaultDale", True),
+        ("", None, None),
+    ],
+)
+async def test_fixed_location_keeps_native_ticket_choice(
+    installation, runtime, location, default_location, saved_ticket
+):
+    tickets = {
+        name: f"AutoEssenceUseEngraveTicket_{name}"
+        for name in ("VFTheHub", "WLSwordVaultDale")
+    }
+    ticket = tickets.get(location or default_location)
+    runner = await _build_task(
+        installation,
+        [
+            {
+                "Info": {"AutoEssenceMode": "Fixed"},
+                "Task": {
+                    **{f"If{name}": False for name in MAAEND_TASKS},
+                    "IfSanity": True,
+                    "IfAutoEssence": True,
+                    "IfAutoCollect": False,
+                    "AutoEssenceMenu": "Location",
+                    "AutoEssenceSpecifiedLocation": location,
+                },
+            }
+        ],
+    )
+    # 3.5 的指定地点使用自己的券开关，未指定时默认开。
+    path = installation / "interface.json"
+    interface = json.loads(path.read_text())
+    interface["import"].append("AutoEssence.json")
+    _write_json(path, interface)
+    select_location = {
+        "type": "select",
+        "cases": [{"name": name, "option": [key]} for name, key in tickets.items()],
+    }
+    if default_location is not None:
+        select_location["default_case"] = default_location
+    _write_json(
+        installation / "AutoEssence.json",
+        {
+            "option": {
+                "AutoEssenceMenu": {"type": "select"},
+                "AutoEssenceSelectLocation": select_location,
+                **{
+                    key: {"type": "switch", "default_case": "Yes"}
+                    for key in tickets.values()
+                },
+            }
+        },
+    )
+    _write_queue(installation, runner, ("AutoEssence",))
+    saved = (
+        Path("data")
+        / runner.script_info.script_id
+        / "Default/ConfigFile/mxu-MaaEnd.json"
+    )
+    queue = json.loads(saved.read_text())
+    source = next(
+        t for t in queue["instances"][0]["tasks"] if t["taskName"] == "AutoEssence"
+    )
+    source["optionValues"] = {
+        "AutoEssenceMenu": {"type": "select", "caseName": "Random"},
+        "AutoEssenceObtainMode": {"type": "select", "caseName": "ObtainScaling2"},
+        "AutoEssenceDoOverride": {"type": "switch", "value": False},
+    }
+    if saved_ticket is not None:
+        source["optionValues"][ticket] = {"type": "switch", "value": saved_ticket}
+    _write_json(saved, queue)
+    await asyncio.wait_for(runner.run(), timeout=5)
+    [active] = [
+        t for run in runtime.launches for t in run if t["taskName"] == "AutoEssence"
+    ]
+    options = active["optionValues"]
+    if location:
+        assert options["AutoEssenceSelectLocation"]["caseName"] == location
+    else:
+        assert "AutoEssenceSelectLocation" not in options
+    assert {key: options[key] for key in tickets.values() if key in options} == (
+        {ticket: {"type": "switch", "value": saved_ticket is True}} if ticket else {}
+    )
+    assert json.loads(saved.read_text()) == queue
+
+
 def _bound_emulator(runner, monkeypatch):
     from auto_mas_core.host import core
 
