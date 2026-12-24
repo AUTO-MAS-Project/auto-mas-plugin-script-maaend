@@ -1579,6 +1579,8 @@ class AutoProxyTask(AutoProxyWorker):
         except Exception as error:
             self.update_failed = True
             message = f"MaaEnd 更新失败，已停止后续任务: {error}"
+            if all(self.completed_phases.values()):
+                message = f"账号游戏任务已完成；{message}"
             update_status(message)
             point(self, "script_update", state="failed", key="mxu")
             await self._drain_writes()
