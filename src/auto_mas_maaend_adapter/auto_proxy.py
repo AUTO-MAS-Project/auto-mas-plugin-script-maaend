@@ -2343,7 +2343,9 @@ class AutoProxyTask(AutoProxyWorker):
                     and task.get("enabled")
                     and self.device
                 ):
-                    raise ValueError("绑定鹰角启动器时请停用原生 CloseGamePC 任务")
+                    # 游戏由 MAS 管理，只停用本轮运行副本里的原生关闭任务。
+                    task["enabled"] = False
+                    logger.info("已绑定鹰角启动器，本轮自动停用原生 CloseGamePC 任务")
                 if task.get("taskName") == _MAAEND_LAUNCH_GAME_PRETASK:
                     self.launcher_game_setting_options = dict(
                         task.get("optionValues") or {}
