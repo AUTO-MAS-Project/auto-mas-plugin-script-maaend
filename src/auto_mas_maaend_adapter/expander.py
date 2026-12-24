@@ -273,6 +273,19 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         # 账号通过维护、每日限制和配置检查后再换设备，不能让跳过项打断交接。
         await self._run_locked_user(user, None)
 
+    async def _prepare_dispatch_device(self, user: TaskUserItem) -> bool:
+        # 账号显式选中了托管正持有的实例时直接复用，重复订阅会与自己冲突。
+        if self._user_config is not None and self.device is not None:
+            binding = self._user_config.game
+            selected = (str(binding.game_id), str(binding.device_id))
+            held = (str(self.script_config.game.game_id), str(self.device.device_uid))
+            if selected == held:
+                if self._user_device is not self.device:
+                    await self._finish_dispatch_device()
+                    self._user_device = self.device
+                return True
+        return await super()._prepare_dispatch_device(user)
+
     async def bind_worker_device(self, worker) -> bool:
         if worker.user_config is not self._user_config:
             raise RuntimeError("账号未持有当前配置锁")

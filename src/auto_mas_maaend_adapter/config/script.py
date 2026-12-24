@@ -308,7 +308,13 @@ class MaaEndConfig(ScriptEntry):
         if target and target != "-":
             for user in ((data.get("users") or {}).get("data") or {}).values():
                 binding = user.get("game") or {}
-                if str(binding.get("game_id")) == str(target):
+                # 同一模拟器下的不同实例是账号自己的选择，只归并到同一实例的绑定。
+                if (
+                    str(binding.get("game_id")) == str(target)
+                    and str(binding.get("device_id") or "-")
+                    in ("-", str(game.get("device_id") or "-"))
+                    and not binding.get("unavailable_reason")
+                ):
                     binding.update(
                         game_id="@parent", device_id="-", unavailable_reason=""
                     )
@@ -335,7 +341,10 @@ async def inherit_matching_game(sender, event):
     if sender.game.game_id == "-":
         return
     for user in sender.users.values():
-        if user.game.game_id == sender.game.game_id:
+        if user.game.game_id == sender.game.game_id and str(user.game.device_id) in (
+            "-",
+            str(sender.game.device_id),
+        ):
             user.game.game_id = "@parent"
             user.game.device_id = "-"
             user.game.unavailable_reason = ""
