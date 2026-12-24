@@ -14,9 +14,7 @@
 #   Contact: DLmaster_361@163.com
 """MaaEnd 托管级展开器：在 L2 已锁的托管配置里准备安装与原生配置，逐账号派发执行器。
 
-TODO(插件化)：手动「检查更新」（旧 execution_mode == "Update" 分支、EndfieldUpdateTask）
-在插件 L3 不再可达——宿主 TaskManager.start_maintenance 只走旧 manager 维护链，插件挂载时
-没有对应入口，因此本模块不再派发该任务。待宿主提供标准维护任务入口后接回。
+手动客户端更新使用普通脚本配置任务，专项参数选择本插件内部执行器。
 """
 
 import asyncio
@@ -25,10 +23,11 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from time import time_ns
+from uuid import UUID
 
-from auto_mas_core import TaskMode, UserExpander
-from auto_mas_core.adapters.script import game_update_result, point
-from auto_mas_core.devices.task import game_device_id, game_target_id
+from auto_mas_core import TaskMode, TaskUserItem, UserExpander
+from auto_mas_core.adapters.script import point
+from auto_mas_core.execution_session import is_worker
 from auto_mas_core.host import core_notify_report as _node_report
 from auto_mas_core.host.config import ConfigCollection, config_manager
 from auto_mas_core.host.core import Config, GameMaintenance, Notify, Publisher
@@ -41,15 +40,12 @@ from auto_mas_core.host.core_script_update import (
     auto_recover_script_install,
     run_script_update,
 )
-from auto_mas_core.host.core_ws import protocol
 from auto_mas_core.host.models_notification_report import (
     TaskResultReport,
     UserReportText,
 )
 from auto_mas_core.host.models_schema import DownloadRequest, WSTaskNoticeData
 from auto_mas_core.host.services import script_install
-from auto_mas_core.host.task_client import client_executable_path, client_launcher_path
-from auto_mas_core.host.task_emulator_core import close_emulator
 from auto_mas_core.host.task_maintenance import get_user_maintenance
 from auto_mas_core.host.task_proxy_helpers import push_dispatch_log
 from auto_mas_core.host.utils import (
@@ -65,7 +61,6 @@ from auto_mas_core.host.utils import io as _utils_io
 from auto_mas_core.host.utils_common_fluxdown_cli import FluxdownCancelUnconfirmed
 
 from . import notifications as _format_maaend
-from .auto_proxy import AutoProxyTask
 from .config import MaaEndConfig, MaaEndUserConfig
 from .config_session import ScriptConfigTask, ScriptViewTask, maaend_config_base
 from .resource_loader import (
@@ -74,16 +69,17 @@ from .resource_loader import (
     MaaEndResourceLoader,
     load_maaend_controller_protocol,
 )
-from .tools import endfield_launcher as _service_endfield_launcher
 from .tools import script_update
 from .tools.backup_archive import archive_native_backup
 from .tools.cloud_shell import CLOUD_SHELL_EXE
-from .tools.managed_recovery import MaaEndInstallAdapter
-from .tools.update import ensure_game_updated
+from .tools.managed_recovery import MaaEndInstallAdapter, discard_uncommitted_staging
 
 logger = get_logger("MaaEnd 调度器")
 # 上游启动任务只按窗口类查已有外壳，同一时刻只派发一路云网页托管。
 _CLOUD_WEB_RUN_LOCK = asyncio.Lock()
+_CLOUD_WEB_SINGLE_ACCOUNT = (
+    "云终末地网页端使用壳窗口当前登录的账号，请只选择一个账号运行"
+)
 
 _SUPPORTED_MODES = (
     TaskMode.AUTO_PROXY,
@@ -93,25 +89,31 @@ _SUPPORTED_MODES = (
 """本专项能派发执行器的任务模式；其余模式由宿主其它入口处理。"""
 
 
+class _UpdateBlocked(RuntimeError):
+    """本轮安装状态未确认；保留原来的托管异常，并记录被挡下的实际派发范围。"""
+
+    def __init__(self, user_uid: UUID):
+        super().__init__("MaaEnd 安装状态未确认，后续账号不再执行")
+        self.user_uid = user_uid
+
+
 class MaaEndExpander(UserExpander[MaaEndConfig]):
     """MaaEnd 控制器"""
 
-    # 全部账号因维护跳过时不占用游戏，也不进入安装恢复、更新或配置备份。
-    defer_game_session = True
     maintenance_message = "终末地正在维护"
 
     def maintenance_game(self, user_config: MaaEndUserConfig) -> str | None:
         """按账号服务器声明宿主维护公告对应的游戏键，不支持的服务器不参与维护判断。"""
-        if isinstance(user_config, MaaEndUserConfig) and user_config.Info.Resource in {
+        if isinstance(user_config, MaaEndUserConfig) and user_config.info.server in {
             "官服",
             "CN",
         }:
             return "endfield"
         return None
 
-    def __init__(self, script, config):
+    def __init__(self, script, config, *, device=None):
         """绑定 L3 上下文并初始化安装访问、原生配置快照、更新准备与报告汇总状态。"""
-        super().__init__(script, config)
+        super().__init__(script, config, device=device)
         self.user_config: ConfigCollection[MaaEndUserConfig] = config.users
 
         self.controller_protocol = ""
@@ -119,8 +121,8 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         self.temp_path: Path | None = None
         self.had_original_script_config = False
         self.prepared = False
-        self.has_proxy_run = False
-        self._keep_last_game = False
+        # 每轮按游戏安装目录缓存更新结果，None 表示可以继续运行。
+        self._parent_close_pending = False
         self.error_image_start_ns: int | None = None
         self.error_screenshot_paths: list[Path] = []
         self._install_access = ExitStack()
@@ -130,10 +132,13 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         self._maintenance_skipped: set[str] = set()
         self._maintenance_until: dict[str, datetime] = {}
         self._maintenance_only = False
+        self._cloud_web_users: tuple[TaskUserItem, ...] | None = None
         # 配置/查看会话要留到 finish() 再决定是否保留 GUI 写回，这里记住最后跑的那个。
         self._active_config_task = None
         # 本轮跑过的自动代理执行器，按账号运行节点索引，收尾报告从它们取节点详情。
         self._proxy_tasks: dict = {}
+        # 仅供本轮报告计数：因安装失败未执行的账号与普通禁用/维护跳过不同。
+        self._update_blocked_users: set[UUID] = set()
 
     @staticmethod
     async def check_prefetch(config) -> list:
@@ -158,6 +163,62 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             )
         ]
 
+    @classmethod
+    async def prepare_execution_session(cls, script, config) -> None:
+        """在主端托管锁内完成分身所需的程序更新；配置和下载授权不下发。"""
+        if (
+            script.task_info is None
+            or script.task_info.mode != TaskMode.AUTO_PROXY
+            or not isinstance(config, MaaEndConfig)
+            or not config.Update.TakeoverEnabled
+            or (root := config.Info.Path) is None
+        ):
+            return
+        runner = cls(script, config)
+        if await runner._skip_all_in_maintenance(ignore_missing=True):
+            # A removed/replaced task account has no worker to settle its row.
+            for user in script.users.values():
+                if user.info.status == "等待":
+                    await runner.record_user_state(
+                        user, status="跳过", reason="用户配置已删除或替换"
+                    )
+            runner.report_account_admission(False)
+            await script.set_state(status="跳过")
+            return
+        if not any(
+            isinstance(entry := runner.resolve_user(user), MaaEndUserConfig)
+            and runner.can_run_user(entry)
+            for user in script.users.values()
+        ):
+            reason = "本轮没有可运行的 MaaEnd 账号"
+            for user in script.users.values():
+                if user.info.status == "等待":
+                    await runner.record_user_state(user, status="跳过", reason=reason)
+            runner.report_account_admission(False)
+            await script.set_log(reason)
+            await script.set_state(status="跳过")
+            return
+
+        runner._set_install_paths(root)
+        try:
+            with script_install.installation_access(root):
+                await runner._recover_install_transactions(
+                    root, config, host_preparation=True
+                )
+                await script_update.confirm_current_install(root)
+                # 本轮写事务前失败可能留下暂存；在主端锁内，只清理无日志
+                # 和无切换备份的暂存，不把已开始的事务交给分身处理。
+                await script_install.run_worker(
+                    discard_uncommitted_staging, root, True, False
+                )
+        except FluxdownCancelUnconfirmed:
+            # Keep the scheduler's special cancellation handling, without URL details.
+            raise FluxdownCancelUnconfirmed("MaaEnd 更新下载尚未确认停止") from None
+        except Exception:
+            raise script_install.InstallUnsafeError(
+                "MaaEnd 分身更新准备失败，请检查更新源及原安装状态"
+            ) from None
+
     async def prefetch_script_update(self) -> None:
         """在托管锁内准备一次 MaaEnd 程序更新，供随后运行直接安装。"""
         config = self.script_config
@@ -177,11 +238,15 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         return super().can_run_user(entry) and (
             self.task_info.mode != TaskMode.AUTO_PROXY
             or not isinstance(entry, MaaEndUserConfig)
-            or entry.Info.RemainedDay != 0
+            or entry.info.remained_day != 0
         )
 
     async def main_task(self) -> None:
         """全部可用账号在维护期时，直接记跳过并保留安装和设备现场。"""
+        if self._host_already_skipped:
+            # The host already recorded this run's actual result and account notices.
+            self.report_account_admission(False)
+            return
         if (
             self.task_info.mode == TaskMode.AUTO_PROXY
             and await self._skip_all_in_maintenance()
@@ -189,20 +254,95 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             return
         if self.task_info.mode == TaskMode.AUTO_PROXY and self._cloud_web:
             async with _CLOUD_WEB_RUN_LOCK:
+                users = tuple(self.script_info.users.values())
+                if self.account_scope is not None and len(users) > 1:
+                    self._cloud_web_users = await self._select_cloud_web_users(users)
+                    if self._maintenance_only:
+                        return
                 await super().main_task()
             return
         await super().main_task()
+
+    async def _select_cloud_web_users(
+        self, users: tuple[TaskUserItem, ...]
+    ) -> tuple[TaskUserItem, ...]:
+        """分身只按本轮租约逐个预检；任何账号启动前冻结至多一个准入项。"""
+        assert self.account_scope is not None
+        self.report_account_admission(False)
+        eligible = []
+        windows = {}
+        for user in users:
+            async with self.account_scope(user) as entry:
+                if entry is None:
+                    await self.record_user_state(
+                        user, status="异常", reason="用户配置已删除或替换"
+                    )
+                    continue
+                if not self.can_run_user(entry):
+                    await self.record_user_state(
+                        user, status="跳过", reason="用户已禁用或剩余天数不足"
+                    )
+                    continue
+                game = self.maintenance_game(entry)
+                if game is not None and game not in windows:
+                    windows[game] = await self._maintenance_window(entry)
+                eligible.append((user, windows.get(game)))
+
+        if eligible and all(window is not None for _, window in eligible):
+            for user, window in eligible:
+                await self._skip_maintenance(user, window)
+            self._maintenance_only = True
+            await self.notify_maintenance()
+            return ()
+        if len(eligible) > 1:
+            raise ValueError(_CLOUD_WEB_SINGLE_ACCOUNT)
+        return tuple(user for user, _ in eligible)
+
+    async def dispatch_users(self, users: tuple[TaskUserItem, ...]) -> None:
+        # 按预检名单重新借用账号，仍由通用派发在实际租约内复核启用状态。
+        if self._cloud_web_users is not None:
+            users = self._cloud_web_users
+        try:
+            await super().dispatch_users(users)
+        except _UpdateBlocked as error:
+            blocked = False
+            for user in users:
+                if user.uid == error.user_uid:
+                    blocked = True
+                    continue
+                if blocked and user.info.status == "等待":
+                    await self.record_user_state(
+                        user,
+                        status="跳过",
+                        reason="前一账号更新失败，安装状态未确认，本轮未执行",
+                    )
+                    self._update_blocked_users.add(user.uid)
+            raise
 
     @property
     def _cloud_web(self) -> bool:
         return self.script_config.Game.ControllerType == CLOUD_WEB_CONTROLLER
 
-    async def _skip_all_in_maintenance(self) -> bool:
+    @property
+    def _uses_host_program_update(self) -> bool:
+        return (
+            is_worker()
+            and self.task_info.mode == TaskMode.AUTO_PROXY
+            and self.script_config.Update.TakeoverEnabled
+        )
+
+    @property
+    def _host_already_skipped(self) -> bool:
+        return self._uses_host_program_update and self.script_info.info.status == "跳过"
+
+    async def _skip_all_in_maintenance(self, *, ignore_missing: bool = False) -> bool:
         users = []
         windows = {}
         for user in self.script_info.users.values():
             config = self.resolve_user(user)
             if not isinstance(config, MaaEndUserConfig):
+                if ignore_missing:
+                    continue
                 return False
             users.append((user, config))
             game = self.maintenance_game(config)
@@ -220,6 +360,16 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
                 runnable.append((user, window))
         if not runnable:
             return False
+        if ignore_missing:
+            suspended = {user.uid for user, _ in runnable}
+            if any(
+                user.uid not in suspended
+                and isinstance(entry := self.resolve_user(user), MaaEndUserConfig)
+                and self.can_run_user(entry)
+                for user in self.script_info.users.values()
+            ):
+                # An account may have become available while querying maintenance.
+                return False
 
         for user, window in runnable:
             await self._skip_maintenance(user, window)
@@ -250,10 +400,37 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         self._install_access.enter_context(
             script_install.installation_access(root_path)
         )
-        self.maaend_config_dir = root_path / "config"
-        self.temp_path = Path.cwd() / f"data/{self.script_info.info.script_id}/Temp"
-        # 安装事务可能移走了程序或资源；必须恢复之后才能据这些文件决定能否运行。
-        await self._recover_install_transactions(root_path, script_config)
+        self._set_install_paths(root_path)
+        if self._uses_host_program_update:
+            # Do not use the worker's intentionally redacted settings to choose a source.
+            # Reacquire the installation lock and reject any unfinished shared transaction.
+            workspace = script_install.workspace(root_path)
+            if any(
+                (path := workspace / name).exists() or path.is_symlink()
+                for name in (
+                    "transaction.json",
+                    "runtime-interface.json",
+                    "previous",
+                    "ready",
+                )
+            ):
+                raise script_install.InstallUnsafeError(
+                    "MaaEnd 安装状态在分身启动前发生变化，请重新运行"
+                )
+            assert self.temp_path is not None
+            if (
+                self.temp_path.exists()
+                or self.temp_path.is_symlink()
+                or _utils_io.read_native_config_snapshot(self.temp_path) is not None
+            ):
+                raise script_install.InstallUnsafeError(
+                    "MaaEnd 原生配置快照在分身启动前发生变化，请重新运行"
+                )
+            await script_update.confirm_current_install(root_path)
+            self._program_update_prepared = True
+        else:
+            # 安装事务可能移走了程序或资源；必须恢复之后才能据这些文件决定能否运行。
+            await self._recover_install_transactions(root_path, script_config)
 
         if not (root_path / "MaaEnd.exe").exists():
             return "MaaEnd.exe文件不存在, 请检查MaaEnd路径设置！"
@@ -268,6 +445,8 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             )
         except (OSError, KeyError, ValueError) as error:
             return f"MaaEnd 控制器配置读取失败: {error}"
+        if self._uses_host_program_update and self.controller_protocol != "Win32":
+            return "更新后的 MaaEnd 控制器不支持桌面分身，请重新检查所选控制器！"
 
         if self._cloud_web and mode == TaskMode.AUTO_PROXY:
             if not IS_WINDOWS:
@@ -287,63 +466,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
                 and self.can_run_user(entry)
             ]
             if len(runnable_users) > 1:
-                return "云终末地网页端使用壳窗口当前登录的账号，请只选择一个账号运行"
-
-        if self.controller_protocol == "Adb" and (
-            game_target_id(script_config) == "-"
-            or game_device_id(script_config) in ["", "-"]
-        ):
-            return "未完成模拟器配置, 请检查托管配置中的模拟器设置！"
-        local_client = self.controller_protocol == "Win32" and not self._cloud_web
-        if local_client and (
-            not client_executable_path(script_config)
-            or not client_executable_path(script_config).exists()
-        ):
-            # 与内置实现一致：绑定的游戏目标不是本地客户端时单独提示，别混成“未完成配置”。
-            target = Config.GameConfig.get(game_target_id(script_config))
-            if (
-                client_executable_path(script_config) is None
-                and target is not None
-                and target.info.type != "client"
-            ):
-                return "所绑定的游戏目标不是本地游戏客户端，请在托管配置中更换游戏目标"
-            return "未完成游戏配置, 请检查托管配置中的游戏设置！"
-
-        if local_client and mode == TaskMode.AUTO_PROXY:
-            loader = MaaEndResourceLoader.get_loaded(root_path)
-            launch_mode = loader.resolve_launch_mode(
-                script_config.Game.LaunchMode, controller_name
-            )
-            if launch_mode == "MaaEnd":
-                if controller_name not in loader.pretask_controllers("LaunchGamePC"):
-                    return (
-                        "当前 MaaEnd 或控制器不支持「MaaEnd 启动」，"
-                        "请选择启动器启动或 MAS 启动"
-                    )
-                if client_launcher_path(script_config):
-                    try:
-                        _service_endfield_launcher.resolve_launcher_exe(
-                            Path(str(client_executable_path(script_config))),
-                            str(client_launcher_path(script_config)),
-                        )
-                    except ValueError as error:
-                        return str(error)
-            else:
-                # MAS 两种启动方式需要有效启动器；原生模式由 MaaEnd 自行定位。
-                client_exe = Path(
-                    str(client_executable_path(script_config) or "").strip()
-                )
-                try:
-                    launcher = _service_endfield_launcher.resolve_launcher_exe(
-                        client_exe, str(client_launcher_path(script_config) or "")
-                    )
-                except ValueError as error:
-                    return str(error)
-                if launcher is None:
-                    return (
-                        "未找到终末地官方启动器, 请选择鹰角官方启动器 "
-                        "Launcher.exe 或 Games.exe！"
-                    )
+                return _CLOUD_WEB_SINGLE_ACCOUNT
 
         if (
             mode == TaskMode.AUTO_PROXY
@@ -357,12 +480,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         return None
 
     async def prepare(self) -> None:
-        """选定游戏会话，快照归档原生配置，再接管终末地客户端更新。"""
-        if self._cloud_web:
-            # 此层借用宿主的设备会话。云网页的配置和账号都直接使用 MaaEnd 的壳。
-            self.game_session = None
-        else:
-            await self.select_game_session()
+        """快照归档原生配置，再接管终末地客户端更新。"""
 
         # 与旧实现一致：开始时间在检查通过、进入准备阶段时取，不把等锁与检查算进去。
         self.begin_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -388,12 +506,16 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         logger.success(f"{self.script_info.info.script_id}已锁定, MAAEnd配置提取完成")
         self.prepared = True
 
-        failure = await self._prepare_game_update()
-        if failure is not None:
-            raise RuntimeError(failure)
+    def _set_install_paths(self, root: Path) -> None:
+        self.maaend_config_dir = root / "config"
+        self.temp_path = Path.cwd() / f"data/{self.script_info.info.script_id}/Temp"
 
     async def _recover_install_transactions(
-        self, root_path: Path, script_config: MaaEndConfig
+        self,
+        root_path: Path,
+        script_config: MaaEndConfig,
+        *,
+        host_preparation: bool = False,
     ) -> None:
         """结算上次未完成的 MaaEnd 原生安装事务，并决定本轮是否接管程序更新。"""
         workspace = script_install.workspace(root_path)
@@ -483,10 +605,14 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             if recovered_automatically:
                 await self._refresh_after_program_install(root_path)
                 self._program_update_prepared = True
+            elif host_preparation:
+                await self._prepare_script_update(root_path, redact_failures=True)
             else:
                 await self._prepare_script_update(root_path)
 
-    async def _prepare_script_update(self, root: Path) -> None:
+    async def _prepare_script_update(
+        self, root: Path, *, redact_failures: bool = False
+    ) -> None:
         """按接管开关准备一次 MaaEnd 程序更新，失败时沿用当前安装继续任务。"""
         if self._program_update_prepared:
             return
@@ -529,13 +655,15 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         except Exception as error:
             point(self, "script_update", state="failed")
             await script_update.confirm_current_install(root)
-            result = f"MaaEnd 更新准备未完成，沿用当前安装继续任务：{error}"
+            result = "MaaEnd 更新准备未完成，沿用检查通过的当前安装继续任务"
+            if not redact_failures:
+                result = f"MaaEnd 更新准备未完成，沿用当前安装继续任务：{error}"
             logger.warning(result)
             await self.script_info.set_log(result)
             with suppress(Exception):
                 await Publisher.send(
                     id=self.task_info.task_id,
-                    type=protocol.TASK_NOTICE,
+                    type="task.notice",
                     data=WSTaskNoticeData(
                         sourceScriptType="MaaEnd", level="warning", message=result
                     ),
@@ -564,87 +692,16 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
                 "MXU 启动时将清除对应的待安装记录",
             )
 
-    async def _prepare_game_update(self) -> str | None:
-        """任务启动前接管终末地 PC 客户端更新。
-
-        更新对象是托管级的 Game.Path，多账号与重试轮次都只该检查一次，所以要赶在本轮
-        游戏被拉起来之前做完——那时才不存在覆盖正被占用文件的竞争。
-
-        跨脚本互斥不在这里做：add_task 按脚本粒度挡重复派发，多账号是同一脚本内的
-        账号集合，同一目录不会被两个脚本并发更新。
-
-        配置/查看会话只是打开 MaaEnd 的配置界面，不该被关掉正在运行的游戏、
-        再多等几 GB 的下载。
-
-        Returns:
-            str | None: 需要阻断本轮任务时返回给用户看的说明；None 表示可以继续。
-        """
-
-        if self.task_info.mode != TaskMode.AUTO_PROXY:
-            return None
-        script_config = self.script_config
-        if not isinstance(script_config, MaaEndConfig):
-            return None
-        if self._cloud_web:
-            return None
-        if (
-            self.controller_protocol == "Win32"
-            and str(script_config.Game.LaunchMode or "").strip() == "Launcher"
-        ):
-            # 启动器启动：游戏更新由官方启动器界面处理（MAS 只负责点按钮与等待），
-            # 跳过 API 直下的更新接管，避免两套更新互相打架
-            logger.info(
-                "启动方式为「启动器启动」，游戏更新交由启动器处理，跳过更新接管"
-            )
-            return None
-        if not script_config.Game.IfAutoUpdate:
-            return None
-        if self.controller_protocol != "Win32":
-            # 改成模拟器后这个勾选会留着；静默跳过会被当成已生效，留一行可查的说明
-            logger.info("终末地客户端更新仅支持 PC 控制器，当前控制器已跳过")
-            return None
-        game_exe = Path(str(client_executable_path(script_config) or "").strip())
-        if not game_exe.is_file():
-            # 路径填错或客户端被移走时留一行可查的说明，别让这道门静默消失
-            logger.info(f"未找到终末地客户端，本轮不检查更新: {game_exe}")
-            return None
-
-        async def report(line: str) -> None:
-            await push_dispatch_log(self.script_info, line)
-
-        try:
-            point(self, "game_update")
-            result = await ensure_game_updated(
-                game_exe,
-                time_limit_minutes=int(script_config.Game.UpdateTimeLimit),
-                progress=report,
-            )
-        except Exception as error:
-            # 能走到这里的只剩「已经开始写游戏目录之后」出的岔子：放行等于让脚本
-            # 跑在半写入的客户端上，一律阻断。
-            point(self, "game_update", state="failed")
-            logger.opt(exception=True).error(
-                f"终末地客户端更新接管异常，中止本轮任务: {error}"
-            )
-            return f"终末地客户端更新异常（{error}），已中止本轮任务"
-
-        # 结论也要在调度台留一句：拦住本轮的那句之外，「已更新至 x」与「判不了所以放行」
-        # 同样得看得见；UpToDate 每轮任务都会出，重复播没人看
-        game_update_result(self, result)
-        if result.status != "UpToDate":
-            await push_dispatch_log(self.script_info, result.message)
-        if result.status == "NeedManualUpdate":
-            return result.message
-        return None
-
-    def build_worker(self, user, config):
+    def build_worker(self, user, config, *, device=None):
         """按任务模式构造 L4：自动代理 / 脚本配置 / 只读查看会话。"""
+        from .auto_proxy import AutoProxyTask
+
         worker = {
             TaskMode.AUTO_PROXY: AutoProxyTask,
             TaskMode.SCRIPT_CONFIG: ScriptConfigTask,
             TaskMode.SCRIPT_VIEW: ScriptViewTask,
         }[self.task_info.mode]
-        return worker(self, user, config)
+        return worker(self, user, config, device=device)
 
     async def spawn(self, child) -> None:
         """派发单账号执行器：维护状态先判，跑完再还原安装目录的原生配置。"""
@@ -656,7 +713,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
                 return
             user_config = child.user_config
             config_base = maaend_config_base(
-                user_config.Info.Base if user_config is not None else None
+                user_config.info.mode if user_config is not None else None
             )
             logger.info(
                 f"账号 {child.user_info.info.user_id} 配置来源: "
@@ -673,9 +730,14 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             await super().spawn(child)
         finally:
             if mode == TaskMode.AUTO_PROXY:
-                if child.game_start_attempted:
-                    self.has_proxy_run = True
-                    self._keep_last_game = child.keeps_game_on_finish
+                if (
+                    child.game_start_attempted
+                    and child.device is not None
+                    and child.device is self.device
+                ):
+                    self._parent_close_pending = (
+                        child.device_close_pending and not child.keeps_game_on_finish
+                    )
                 # 执行器自持本轮的节点详情素材与诊断截图，收尾报告从这里取。
                 self._proxy_tasks[child.user_info.uid] = child
                 self.error_screenshot_paths.extend(
@@ -685,7 +747,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
                 await self._restore_script_config_from_temp()
         if mode == TaskMode.AUTO_PROXY and getattr(child, "update_failed", False):
             # 安装状态未确认时，同一目录上的后续账号也不能继续执行。
-            raise RuntimeError("MaaEnd 安装状态未确认，后续账号不再执行")
+            raise _UpdateBlocked(child.user_info.uid)
 
     def is_last_participating_user(self, current) -> bool:
         """还设备前查看后续账号的准入状态，维护结果复用本轮已查的信息。"""
@@ -733,7 +795,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         logger.info(line)
         await Publisher.send(
             id=self.task_info.task_id,
-            type=protocol.TASK_NOTICE,
+            type="task.notice",
             data=WSTaskNoticeData(
                 sourceScriptType="MaaEnd", level="info", message=line
             ),
@@ -759,6 +821,8 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
 
     async def final_task(self) -> None:
         """执行 L3 公共收尾；全部账号因维护跳过且无错误或取消时把托管结果记为跳过。"""
+        if self._host_already_skipped and not self._entered and not self.cancelled:
+            return
         if self._maintenance_only and not self.cancelled and self.error is None:
             await self.script_info.set_state(status="跳过")
             return
@@ -782,13 +846,10 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             self._cleanup_script_config_temp()
 
             if self.task_info.mode == TaskMode.AUTO_PROXY:
-                # 只关闭本轮打开过的模拟器，并保留最后一个完成账号的游戏设置。
-                if (
-                    not self._cloud_web
-                    and self.has_proxy_run
-                    and not self._keep_last_game
-                ):
-                    await close_emulator(self, index=game_device_id(self.script_config))
+                # 仅兜底本层持有且账号尚未关闭的设备。
+                if self.device and self._parent_close_pending:
+                    await self.device.close()
+                    self._parent_close_pending = False
                 await config_manager.flush()
                 await self._push_proxy_report()
         finally:
@@ -797,8 +858,31 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
     async def _push_proxy_report(self) -> None:
         """把账号结果整理成自动代理报告，连同错误截图一起推送。"""
         users = tuple(self.script_info.users.values())
-        completed = sum(user.info.status == "完成" for user in users)
-        uncompleted = sum(user.info.status in {"异常", "等待"} for user in users)
+        update_failures = {
+            uid: task
+            for uid, task in self._proxy_tasks.items()
+            if task.update_failed and not task.stopped_manually
+        }
+        # 报告区分游戏任务完成和托管/安装失败；不修改账号运行状态、
+        # 每日代理计数、失败后清理或安装状态未确认时的阻断。
+        completed_users = {
+            user.uid
+            for user in users
+            if user.info.status == "完成"
+            or (
+                user.uid in update_failures
+                and all(update_failures[user.uid].completed_phases.values())
+            )
+        }
+        completed = len(completed_users)
+        uncompleted = sum(
+            user.uid not in completed_users
+            and (
+                user.info.status in {"异常", "等待"}
+                or user.uid in self._update_blocked_users
+            )
+            for user in users
+        )
         error_count = sum(user.info.status == "异常" for user in users)
 
         title = (
@@ -806,7 +890,9 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             f"{self.script_info.info.name or '空白'}"
             f"的{TASK_MODE_ZH[TaskMode.AUTO_PROXY]}任务报告"
         )
-        user_result_text = self._render_user_results(has_uncompleted=uncompleted > 0)
+        user_result_text = self._render_user_results(
+            has_uncompleted=uncompleted > 0 or bool(update_failures)
+        )
         # 报告正文整块镜像进调度台，没配推送的用户也能看到账号结果
         if user_result_text:
             await self.script_info.set_log(
@@ -841,6 +927,20 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         try:
             if self.all_users_maintenance_skipped:
                 await self.notify_maintenance()
+            elif update_failures and not uncompleted:
+                # 游戏任务确实都完成，但安装失败。普通任务报告的失败推送门槛
+                # 依赖未完成数，改用现有失败通知目标，避免虚增未完成账号或漏报。
+                targets = Notify.failure_targets()
+                if targets:
+                    await Notify.dispatch_task_notification(
+                        payload=_format_maaend.build_update_failure_payload(
+                            title=f"{title}：MaaEnd 更新失败",
+                            message=report,
+                            images=error_images,
+                        ),
+                        targets=targets,
+                        task_info=self.task_info,
+                    )
             else:
                 await Notify.push_proxy_result(
                     title=title,
@@ -853,7 +953,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             with suppress(Exception):
                 await Publisher.send(
                     id=self.task_info.task_id,
-                    type=protocol.TASK_NOTICE,
+                    type="task.notice",
                     data=WSTaskNoticeData(
                         sourceScriptType="MaaEnd",
                         level="error",
@@ -875,7 +975,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         with suppress(Exception):
             await Publisher.send(
                 id=self.task_info.task_id,
-                type=protocol.TASK_NOTICE,
+                type="task.notice",
                 data=WSTaskNoticeData(
                     sourceScriptType="MaaEnd",
                     level="error",

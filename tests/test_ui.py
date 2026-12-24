@@ -1,8 +1,14 @@
 """托管、账号和计划编辑器的宿主契约。"""
 
+import json
+import os
+import re
 from email import message_from_bytes
+from email.parser import BytesParser
 from pathlib import Path
 from shutil import copy2, copytree
+from unittest.mock import Mock
+from urllib.parse import urlsplit
 from zipfile import ZipFile
 
 import pytest
@@ -21,12 +27,14 @@ from app.plugin.types import PluginState
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+import auto_mas_maaend_adapter
+
 NAME = "maaend_adapter"
 MODULE = "auto_mas_maaend_adapter"
 SOURCE = Path(__file__).resolve().parents[1]
-PACKAGE = SOURCE / "src" / MODULE
+PACKAGE = Path(auto_mas_maaend_adapter.__file__).resolve().parent
 PAGES = {"script", "user", "plan"}
-LOCALES = ("zh-CN", "en-US", "ja-JP")
+LOCALES = ("zh-CN", "zh-TW", "en-US", "ja-JP", "de-DE", "sv-SE")
 
 
 def frontend_mount():
@@ -90,7 +98,19 @@ async def test_built_panels_served_for_native_mount(monkeypatch, tmp_path):
             assert css_resp.headers["Content-Type"].startswith("text/css")
             assert css_resp.headers["X-Content-Type-Options"] == "nosniff"
 
-    for filename in ("zh_CN.json", "en.json", "ja.json"):
+    catalogs = [
+        json.loads((PACKAGE / "i18n" / f"{locale}.json").read_text(encoding="utf-8"))
+        for locale in LOCALES
+    ]
+    assert all(catalog.keys() == catalogs[0].keys() for catalog in catalogs[1:])
+    for filename in (
+        "zh_CN.json",
+        "zh_TW.json",
+        "en.json",
+        "ja.json",
+        "de_DE.json",
+        "sv_SE.json",
+    ):
         (tmp_path / filename).write_text('{"core.test": "host"}', encoding="utf-8")
     manager = I18nManager(tmp_path)
     manager.set_package_roots({NAME: PACKAGE})
@@ -149,7 +169,11 @@ async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
     user_ui = config_editor_context(user)
     assert user_ui.blocks is None
     assert user_ui.frontendSurfaces == {"user": user_mount}
-    assert user_ui.nativeSession == "config"
+    assert "ScriptConfig" in user.info.supported_modes
+    assert all(
+        hint["field"] != "edit_native"
+        for hint in user._get_ui_hints().get("action", [])
+    )
     assert [(pool.key, pool.kind) for pool in user_ui.backupTargets] == [
         ("mas", "user"),
         ("native", "script"),
@@ -161,14 +185,14 @@ async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
         hint["field"] == "Key" and hint["editable"]
         for hint in plan._get_ui_hints()["ALL"]
     )
-    resource_before = user.Info.Resource
+    resource_before = user.info.server
     script.Game.ControllerType = "CloudWeb"
     await script.commit()
-    assert not any(hint["field"] == "Resource" for hint in user._get_ui_hints()["Info"])
+    assert not any(hint["field"] == "server" for hint in user._get_ui_hints()["info"])
     script.Game.ControllerType = "Win32-Front"
     await script.commit()
-    assert any(hint["field"] == "Resource" for hint in user._get_ui_hints()["Info"])
-    assert user.Info.Resource == resource_before
+    assert any(hint["field"] == "server" for hint in user._get_ui_hints()["info"])
+    assert user.info.server == resource_before
 
     prefix = f"/api/plugin/{NAME}"
     async with AsyncClient(
@@ -182,21 +206,26 @@ async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
         response = await client.get(
             f"{prefix}/editor/script/{script_id}", headers=headers
         )
-        assert response.json() == {"path": None, "executable": None, "launcher": None}
+        assert response.json() == {"path": None}
         assert (
             await client.get(
                 f"{prefix}/editor/script/{script_id}/update", headers=headers
             )
-        ).json() is None
+        ).status_code in (404, 405)
         user_url = f"{prefix}/editor/user/{script_id}/{user_id}"
         assert (await client.get(user_url, headers=headers)).status_code == 403
         headers["X-Plugin-Ui-Page"] = "user"
-        assert (await client.get(user_url, headers=headers)).json()[
-            "quickConfig"
-        ] is True
+        context = (await client.get(user_url, headers=headers)).json()
+        assert context["quickConfig"] is True
+        # 账号还未关联计划，草稿中选中它也应能立即预览当天任务。
+        assert user.info.sanity_mode == "Fixed"
+        assert user.info.auto_essence_mode == "Fixed"
+        assert context["plans"][str(plan_id)]["key"] == plan.get_current_key()
         headers["X-Plugin-Ui-Page"] = "plan"
         plan_url = f"{prefix}/editor/plan/{plan_id}"
-        assert (await client.get(plan_url, headers=headers)).json()["mode"] == "ALL"
+        plan_context = (await client.get(plan_url, headers=headers)).json()
+        assert plan_context["mode"] == plan_context["currentSlot"] == "ALL"
+        assert plan_context["inventoryDefaults"] == context["inventoryDefaults"]
         assert (await client.get(f"{plan_url}/options", headers=headers)).json()[
             "crisisDrills"
         ] == []
@@ -219,28 +248,98 @@ async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
         assert plan.ALL.Key.SanityTaskType == "Essence"
         headers["X-Plugin-Ui-Activation"] = "stale"
         assert (await client.get(plan_url, headers=headers)).status_code == 409
-        for root in ("/api/scripts", prefix):
-            reply = await client.post(
-                f"{root}/maaend/options", json={"scriptId": str(script_id)}
-            )
-            assert reply.status_code == 200 and reply.json()["code"] != 200
+        reply = await client.post(
+            f"{prefix}/maaend/options", json={"scriptId": str(script_id)}
+        )
+        assert reply.status_code == 200 and reply.json()["code"] != 200
     api_paths = app.openapi()["paths"]
-    assert "/api/scripts/maaend/options" in api_paths
-    assert not any(path.startswith(prefix) for path in api_paths)
+    assert f"{prefix}/maaend/options" in api_paths
+    assert not any(path.startswith("/api/scripts/maaend") for path in api_paths)
     await adapter.on_disable()
 
 
-def test_wheel_contains_ui_and_locales(monkeypatch, tmp_path):
-    from setuptools.build_meta import build_wheel
+async def test_plan_options_merge_routes_and_inventory(monkeypatch, tmp_path):
+    from auto_mas_maaend_adapter import panel_api
 
-    checkout = tmp_path / "sources"
-    checkout.mkdir()
-    for filename in ("pyproject.toml", "README.md", "LICENSE"):
-        copy2(SOURCE / filename, checkout)
-    copytree(PACKAGE, checkout / "src" / MODULE)
-    monkeypatch.chdir(checkout)
-    wheel = tmp_path / build_wheel(str(tmp_path))
+    scripts = {}
+    for name in ("a", "b"):
+        scripts[name] = Mock(
+            spec=panel_api.MaaEndConfig, Info=Mock(Path=tmp_path / name)
+        )
+    monkeypatch.setattr(panel_api.Config, "ScriptConfig", scripts)
+
+    def options(path):
+        items = [{"value": key, "label": key} for key in ("shared", path.name)]
+        return {
+            "crisisDrills": [],
+            "essenceLocations": [],
+            "essenceMenus": [],
+            "essenceTargetWeaponGroups": [],
+            "autoCollectGroups": [
+                {
+                    "value": "routes",
+                    "label": "routes",
+                    "region": "",
+                    "regionLabel": "",
+                    "configKey": "AutoCollectRoutes",
+                    "options": items,
+                    "defaultCases": ["shared", path.name],
+                }
+            ],
+            "inventory": {
+                "description": "targets",
+                "inputs": items,
+                "claimModes": items,
+            },
+        }
+
+    monkeypatch.setattr(panel_api, "get_loaded_maaend_options", options)
+    result = await panel_api.plan_options(panel_api.MaaEndPlanConfig())
+    (group,) = result.autoCollectGroups
+    assert group.defaultCases == ["shared", "a", "b"]
+    for items in (group.options, result.inventory.inputs, result.inventory.claimModes):
+        assert [item.value for item in items] == group.defaultCases
+
+
+def _check_market_metadata(archive):
+    [path] = [p for p in archive.namelist() if p.endswith(".dist-info/METADATA")]
+    info = BytesParser().parsebytes(archive.read(path))
+    for item in info.get_all("Project-URL", []):
+        _, url = item.split(",", 1)
+        parsed = urlsplit(url.strip())
+        assert parsed.scheme in {"https", "http"} and parsed.netloc
+    body = info.get_payload(decode=True).decode("utf-8")
+    match = re.match(r"^\s*<!--\s*auto-mas:i18n\s+(.*?)\s*-->", body, re.DOTALL)
+    assert match, "wheel 缺少插件市场多语言展示声明"
+    display = json.loads(match[1])
+    for locale in ("zh_CN", "en", "ja"):
+        for field in ("display_name_i18n", "description_i18n"):
+            value = display[field].get(locale)
+            assert isinstance(value, str) and value.strip(), (field, locale)
+        tags = display["tags_i18n"].get(locale)
+        assert (
+            isinstance(tags, list)
+            and tags
+            and all(isinstance(tag, str) and tag.strip() for tag in tags)
+        ), locale
+
+
+def test_wheel_contains_ui_and_locales(monkeypatch, tmp_path):
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        [wheel] = (SOURCE / "dist").glob("*.whl")
+        assert not PACKAGE.is_relative_to(SOURCE / "src")
+    else:
+        from setuptools.build_meta import build_wheel
+
+        checkout = tmp_path / "sources"
+        checkout.mkdir()
+        for filename in ("pyproject.toml", "README.md", "LICENSE"):
+            copy2(SOURCE / filename, checkout)
+        copytree(PACKAGE, checkout / "src" / MODULE)
+        monkeypatch.chdir(checkout)
+        wheel = tmp_path / build_wheel(str(tmp_path))
     with ZipFile(wheel) as archive:
+        _check_market_metadata(archive)
         metadata = next(
             name for name in archive.namelist() if name.endswith(".dist-info/METADATA")
         )

@@ -1,5 +1,5 @@
 import { resolve } from 'node:path'
-import { rmSync } from 'node:fs'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import vue from '@vitejs/plugin-vue'
 import { build } from 'vite'
 
@@ -15,6 +15,7 @@ const globals = {
   'ant-design-vue': '__AUTO_MAS_HOST__.antd',
   '@ant-design/icons-vue': '__AUTO_MAS_HOST__.icons',
   '@auto-mas/host': '__AUTO_MAS_HOST__.host',
+  '@auto-mas/controls': '__AUTO_MAS_HOST__.controls',
   '@auto-mas/ui': '__AUTO_MAS_HOST__.ui',
   '@auto-mas/blocks': '__AUTO_MAS_HOST__.blocks',
   vuedraggable: '__AUTO_MAS_HOST__.vuedraggable',
@@ -59,4 +60,11 @@ for (const { name, entry } of entries) {
       },
     },
   })
+  // 构建后的完整样式归属插件根节点，覆盖 Vue scoped 与公共面板样式。
+  const stylesheet = resolve(outDir, `${name}.css`)
+  const css = readFileSync(stylesheet, 'utf8')
+  writeFileSync(
+    stylesheet,
+    `@scope (.mas-plugin-root[data-plugin-id="maaend_adapter"]) {\n${css}\n}\n`
+  )
 }
