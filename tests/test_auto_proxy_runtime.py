@@ -851,6 +851,30 @@ def _bound_emulator(runner, monkeypatch):
     return emulator
 
 
+async def test_bound_launcher_skips_native_close_game_task(installation, runtime):
+    runner = await _build_task(installation, [{"Info": {"IfQuickConfig": False}}])
+    native_path = _write_queue(
+        installation, runner, ("ProtocolSpace", "CloseGamePC"), use_native=False
+    )
+    queue_path = (
+        Path("data")
+        / runner.script_info.script_id
+        / "Default/ConfigFile/mxu-MaaEnd.json"
+    )
+    native_before = native_path.read_bytes()
+    queue_before = queue_path.read_bytes()
+
+    await asyncio.wait_for(runner.run(), timeout=5)
+
+    assert [[task["taskName"] for task in queue] for queue in runtime.launches] == [
+        ["ProtocolSpace"]
+    ]
+    assert runner.script_info.user_list[0].status == "完成"
+    # 只停用本轮运行副本，保存的配置保持原样。
+    assert native_path.read_bytes() == native_before
+    assert queue_path.read_bytes() == queue_before
+
+
 @pytest.mark.parametrize("controller", ["Win32-Front", "ADB"])
 async def test_empty_queue_leaves_game_and_emulator_untouched(
     controller, installation, runtime, monkeypatch
