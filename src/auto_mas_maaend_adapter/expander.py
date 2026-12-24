@@ -23,6 +23,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from time import time_ns
+from uuid import UUID
 
 from auto_mas_core import TaskMode, TaskUserItem, UserExpander
 from auto_mas_core.adapters.script import point
@@ -88,6 +89,14 @@ _SUPPORTED_MODES = (
 """本专项能派发执行器的任务模式；其余模式由宿主其它入口处理。"""
 
 
+class _UpdateBlocked(RuntimeError):
+    """本轮安装状态未确认；保留原来的托管异常，并记录被挡下的实际派发范围。"""
+
+    def __init__(self, user_uid: UUID):
+        super().__init__("MaaEnd 安装状态未确认，后续账号不再执行")
+        self.user_uid = user_uid
+
+
 class MaaEndExpander(UserExpander[MaaEndConfig]):
     """MaaEnd 控制器"""
 
@@ -128,6 +137,8 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         self._active_config_task = None
         # 本轮跑过的自动代理执行器，按账号运行节点索引，收尾报告从它们取节点详情。
         self._proxy_tasks: dict = {}
+        # 仅供本轮报告计数：因安装失败未执行的账号与普通禁用/维护跳过不同。
+        self._update_blocked_users: set[UUID] = set()
 
     @staticmethod
     async def check_prefetch(config) -> list:
@@ -291,7 +302,22 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         # 按预检名单重新借用账号，仍由通用派发在实际租约内复核启用状态。
         if self._cloud_web_users is not None:
             users = self._cloud_web_users
-        await super().dispatch_users(users)
+        try:
+            await super().dispatch_users(users)
+        except _UpdateBlocked as error:
+            blocked = False
+            for user in users:
+                if user.uid == error.user_uid:
+                    blocked = True
+                    continue
+                if blocked and user.info.status == "等待":
+                    await self.record_user_state(
+                        user,
+                        status="跳过",
+                        reason="前一账号更新失败，安装状态未确认，本轮未执行",
+                    )
+                    self._update_blocked_users.add(user.uid)
+            raise
 
     @property
     def _cloud_web(self) -> bool:
@@ -721,7 +747,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
                 await self._restore_script_config_from_temp()
         if mode == TaskMode.AUTO_PROXY and getattr(child, "update_failed", False):
             # 安装状态未确认时，同一目录上的后续账号也不能继续执行。
-            raise RuntimeError("MaaEnd 安装状态未确认，后续账号不再执行")
+            raise _UpdateBlocked(child.user_info.uid)
 
     def is_last_participating_user(self, current) -> bool:
         """还设备前查看后续账号的准入状态，维护结果复用本轮已查的信息。"""
@@ -832,8 +858,31 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
     async def _push_proxy_report(self) -> None:
         """把账号结果整理成自动代理报告，连同错误截图一起推送。"""
         users = tuple(self.script_info.users.values())
-        completed = sum(user.info.status == "完成" for user in users)
-        uncompleted = sum(user.info.status in {"异常", "等待"} for user in users)
+        update_failures = {
+            uid: task
+            for uid, task in self._proxy_tasks.items()
+            if task.update_failed and not task.stopped_manually
+        }
+        # 报告区分游戏任务完成和托管/安装失败；不修改账号运行状态、
+        # 每日代理计数、失败后清理或安装状态未确认时的阻断。
+        completed_users = {
+            user.uid
+            for user in users
+            if user.info.status == "完成"
+            or (
+                user.uid in update_failures
+                and all(update_failures[user.uid].completed_phases.values())
+            )
+        }
+        completed = len(completed_users)
+        uncompleted = sum(
+            user.uid not in completed_users
+            and (
+                user.info.status in {"异常", "等待"}
+                or user.uid in self._update_blocked_users
+            )
+            for user in users
+        )
         error_count = sum(user.info.status == "异常" for user in users)
 
         title = (
@@ -841,7 +890,9 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             f"{self.script_info.info.name or '空白'}"
             f"的{TASK_MODE_ZH[TaskMode.AUTO_PROXY]}任务报告"
         )
-        user_result_text = self._render_user_results(has_uncompleted=uncompleted > 0)
+        user_result_text = self._render_user_results(
+            has_uncompleted=uncompleted > 0 or bool(update_failures)
+        )
         # 报告正文整块镜像进调度台，没配推送的用户也能看到账号结果
         if user_result_text:
             await self.script_info.set_log(
@@ -876,6 +927,20 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         try:
             if self.all_users_maintenance_skipped:
                 await self.notify_maintenance()
+            elif update_failures and not uncompleted:
+                # 游戏任务确实都完成，但安装失败。普通任务报告的失败推送门槛
+                # 依赖未完成数，改用现有失败通知目标，避免虚增未完成账号或漏报。
+                targets = Notify.failure_targets()
+                if targets:
+                    await Notify.dispatch_task_notification(
+                        payload=_format_maaend.build_update_failure_payload(
+                            title=f"{title}：MaaEnd 更新失败",
+                            message=report,
+                            images=error_images,
+                        ),
+                        targets=targets,
+                        task_info=self.task_info,
+                    )
             else:
                 await Notify.push_proxy_result(
                     title=title,
@@ -990,6 +1055,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             self.temp_path,
             self.maaend_config_dir,
             expected_script_id=self.script_info.info.script_id,
+            preserve_on_mismatch=True,
         )
         if result == "restored":
             logger.info("已恢复上次中断前的 MaaEnd 原始配置")
@@ -1000,7 +1066,8 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             )
         elif result == "skipped":
             logger.warning(
-                "检测到 MaaEnd 原生配置在中断后被改动, 已保留当前配置并丢弃旧快照"
+                "MaaEnd 原生配置指纹不匹配，已保留当前配置。"
+                f"原始快照保存在 {self.temp_path}.unresolved（重名时追加数字后缀）"
             )
 
     def _cleanup_script_config_temp(self) -> None:

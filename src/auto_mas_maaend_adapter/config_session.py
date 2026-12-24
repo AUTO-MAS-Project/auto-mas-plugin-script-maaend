@@ -39,6 +39,7 @@ from auto_mas_core.host.utils import constants as _utils_constants
 from auto_mas_core.host.utils import io as _utils_io
 
 from .tools.backup_archive import archive_mas_runtime_backup, read_overlay_values
+from .tools.native_config import inject_native_config
 
 logger = get_logger("MaaEnd 脚本设置")
 
@@ -207,11 +208,8 @@ class MaaEndSessionMixin:
             and self.config_file_path
             and (self.config_file_path / "mxu-MaaEnd.json").exists()
         ):
-            _utils_io.replace_dir(self.config_file_path, self.maaend_set_path)
-            _utils_io.mark_native_config_injected(
-                Path.cwd() / f"data/{self.script_info.info.script_id}/Temp",
-                self.maaend_set_path,
-                script_id=self.script_info.info.script_id,
+            inject_native_config(
+                self.config_file_path, self.maaend_set_path, self.script_info.info.script_id
             )
         elif (
             self.use_mas_config

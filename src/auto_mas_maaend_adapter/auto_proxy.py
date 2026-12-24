@@ -124,7 +124,9 @@ from .tools.cloud_shell import (
 from .tools.cloud_web_log import CloudWebLoginLog
 from .tools.log_bundle import export_failure_logs
 from .tools.log_statistics import parse_maaend_failed_tasks, parse_maaend_statistics
+from .tools.native_config import inject_native_config
 from .update_takeover import (
+    is_mxu_installing,
     read_new_mxu_logs,
     snapshot_mxu_logs,
     update_maaend_after_stage,
@@ -1399,14 +1401,17 @@ class AutoProxyTask(AutoProxyWorker):
             while process.returncode is None:
                 await asyncio.sleep(0.2)
 
+        async def read_queue_completed(offsets: dict[Path, int]) -> bool:
+            lines = await asyncio.to_thread(
+                read_new_mxu_logs, self.maaend_root_path, offsets
+            )
+            return any(_MXU_TASKS_COMPLETED.search(line) for line in lines)
+
         async def wait_completed() -> None:
             # 与更新接管独立消费偏移，不能吃掉首阶段的下载记录。
             offsets = log_offsets.copy()
             while True:
-                lines = await asyncio.to_thread(
-                    read_new_mxu_logs, self.maaend_root_path, offsets
-                )
-                if any(_MXU_TASKS_COMPLETED.search(line) for line in lines):
+                if await read_queue_completed(offsets):
                     return
                 await asyncio.sleep(0.5)
 
@@ -1472,15 +1477,36 @@ class AutoProxyTask(AutoProxyWorker):
                 await self.cur_user_log.set_state(status="MaaEnd 日志读取失败")
             elif exit_task in done or monitor.done() or queue_completed:
                 await self.maaend_log_monitor.stop()
+                # stdout 可能先于 MXU 日志轮询结束，再查一次本轮日志的完成标记。
+                completed_by_log = queue_completed
+                if not completed_by_log and any(
+                    len(tasks) > 1 for tasks in (self.task_dict or {}).values()
+                ):
+                    try:
+                        completed_by_log = await read_queue_completed(
+                            log_offsets.copy()
+                        )
+                    except (OSError, UnicodeError) as error:
+                        logger.warning(f"MXU 队列完成标记读取失败: {error}")
                 await self.check_log(
                     self.maaend_log_monitor.log_contents,
                     self.maaend_log_monitor.latest_time,
                     if_stream_end=True,
+                    queue_completed=completed_by_log,
                 )
             if queue_completed and process.returncode is None:
-                # 队列结束不代表成功；先解析结果，再关掉挂起进程，避免更新接管继续等它。
-                logger.warning("MaaEnd 队列已结束但进程未退出，正在中止脚本进程")
-                await self.maaend_process_manager.kill()
+                # 安装已开始时交给首阶段更新接管确认结果；其他挂起仍按原流程中止。
+                if (
+                    self.stage == self.first_run_mode
+                    and not self._cloud_web_login_required
+                    and await asyncio.to_thread(
+                        is_mxu_installing, self.maaend_root_path, log_offsets
+                    )
+                ):
+                    logger.info("MaaEnd 队列已结束，等待正在进行的更新安装")
+                else:
+                    logger.warning("MaaEnd 队列已结束但进程未退出，正在中止脚本进程")
+                    await self.maaend_process_manager.kill()
         finally:
             exit_task.cancel()
             result_task.cancel()
@@ -1579,6 +1605,8 @@ class AutoProxyTask(AutoProxyWorker):
         except Exception as error:
             self.update_failed = True
             message = f"MaaEnd 更新失败，已停止后续任务: {error}"
+            if all(self.completed_phases.values()):
+                message = f"账号游戏任务已完成；{message}"
             update_status(message)
             point(self, "script_update", state="failed", key="mxu")
             await self._drain_writes()
@@ -2027,6 +2055,7 @@ class AutoProxyTask(AutoProxyWorker):
             menu = "Target" if target_weapons else "Location"
         root_path = self._maaend_root_path()
 
+        native_menu = option_values.get("AutoEssenceMenu")
         has_menu = self._maaend_task_option_supported("AutoEssence", "AutoEssenceMenu")
         if has_menu:
             option_values["AutoEssenceMenu"] = {
@@ -2120,13 +2149,43 @@ class AutoProxyTask(AutoProxyWorker):
                     "caseName": "ObtainScaling2",
                 }
         elif has_menu and menu == "Location":
-            if location and self._maaend_task_option_supported(
+            if self._maaend_task_option_supported(
                 "AutoEssence", "AutoEssenceSelectLocation"
             ):
-                option_values["AutoEssenceSelectLocation"] = {
-                    "type": "select",
-                    "caseName": location,
-                }
+                if location:
+                    option_values["AutoEssenceSelectLocation"] = {
+                        "type": "select",
+                        "caseName": location,
+                    }
+                obtain = option_values.get("AutoEssenceObtainMode")
+                if (
+                    native_menu == {"type": "select", "caseName": "Random"}
+                    and isinstance(obtain, dict)
+                    and obtain.get("caseName") in ("ObtainScaling1", "ObtainScaling2")
+                    and option_values.get("AutoEssenceDoOverride")
+                    == {"type": "switch", "value": False}
+                ):
+                    # 默认地点只用于找到刻写券开关，仍由 MaaEnd 自己选择地点。
+                    ticket_location = location
+                    if not ticket_location and root_path is not None:
+                        try:
+                            ticket_location = (
+                                MaaEndResourceLoader.get_loaded(
+                                    root_path
+                                ).default_essence_location()
+                                or ""
+                            )
+                        except (OSError, KeyError, TypeError, ValueError) as error:
+                            logger.debug(f"读取 MaaEnd 默认基质地点失败: {error}")
+                    if ticket_location:
+                        ticket = f"AutoEssenceUseEngraveTicket_{ticket_location}"
+                        if (
+                            ticket not in option_values
+                            and self._maaend_task_option_supported(
+                                "AutoEssence", ticket
+                            )
+                        ):
+                            option_values[ticket] = {"type": "switch", "value": False}
         elif self._maaend_task_option_supported(
             "AutoEssence", "AutoEssenceChooseLocation"
         ):
@@ -2200,26 +2259,8 @@ class AutoProxyTask(AutoProxyWorker):
                 base=config_base,
             )
 
-        snapshot_path = Path.cwd() / f"data/{self.script_info.script_id}/Temp"
-        snapshot_state = _utils_io.read_native_config_snapshot(
-            snapshot_path, expected_script_id=self.script_info.script_id
-        )
-        if snapshot_state is not None:
-            pending_fp = _utils_io.dir_fingerprint(maaend_config_path)
-            if pending_fp != snapshot_state.baseline:
-                _utils_io.write_native_config_snapshot(
-                    snapshot_path,
-                    script_id=snapshot_state.script_id,
-                    original_exists=snapshot_state.original_exists,
-                    baseline=snapshot_state.baseline,
-                    injected=snapshot_state.injected,
-                    pending_injected=pending_fp,
-                )
-        _utils_io.swap_in_dir(maaend_config_path, self.maaend_set_path)
-        _utils_io.mark_native_config_injected(
-            snapshot_path,
-            self.maaend_set_path,
-            script_id=self.script_info.script_id,
+        inject_native_config(
+            maaend_config_path, self.maaend_set_path, self.script_info.script_id
         )
         maaend_set = _utils_io.read_file(self.maaend_set_path / "mxu-MaaEnd.json")
         for field in ("version", "interfaceTaskSnapshot"):
@@ -2348,7 +2389,9 @@ class AutoProxyTask(AutoProxyWorker):
                     and task.get("enabled")
                     and self.device
                 ):
-                    raise ValueError("绑定鹰角启动器时请停用原生 CloseGamePC 任务")
+                    # 游戏由 MAS 管理，只停用本轮运行副本里的原生关闭任务。
+                    task["enabled"] = False
+                    logger.info("已绑定鹰角启动器，本轮自动停用原生 CloseGamePC 任务")
                 if task.get("taskName") == _MAAEND_LAUNCH_GAME_PRETASK:
                     self.launcher_game_setting_options = dict(
                         task.get("optionValues") or {}
@@ -2787,6 +2830,8 @@ class AutoProxyTask(AutoProxyWorker):
         log_content: list[str],
         latest_time: datetime,
         if_stream_end: bool = False,
+        *,
+        queue_completed: bool = False,
     ) -> None:
         """日志回调"""
 
@@ -2847,9 +2892,8 @@ class AutoProxyTask(AutoProxyWorker):
                 try:
                     task_name = ""
                     completed_task_names: set[str] = set()
-                    task_index = {
-                        k: {"index": 0, "list": list(v.keys())}
-                        for k, v in self.task_dict.items()
+                    task_results: dict[str, list[bool]] = {
+                        name: [] for name in self.task_dict
                     }
                     for log_line in self.cur_user_log.content:
                         match = re.search(r"任务开始:\s*(.+)", log_line)
@@ -2858,20 +2902,34 @@ class AutoProxyTask(AutoProxyWorker):
                             task_name in self.task_dict
                             and f"任务完成: {task_name}" in log_line
                         ):
-                            self.task_dict[task_name][
-                                task_index[task_name]["list"][
-                                    task_index[task_name]["index"]
-                                ]
-                            ] = False
-                            completed_task_names.add(
-                                self.task_name_map.get(task_name, task_name)
-                            )
-                            task_index[task_name]["index"] += 1
+                            task_results[task_name].append(True)
                         elif (
-                            task_name in task_index
+                            task_name in task_results
                             and f"任务失败: {task_name}" in log_line
                         ):
-                            task_index[task_name]["index"] += 1
+                            task_results[task_name].append(False)
+
+                    # 日志只有任务名。提前退出时，即使终态数量恰好相等，
+                    # 也可能是前一个实例重试、后一个实例尚未运行。
+                    for task_name, results in task_results.items():
+                        task_ids = list(self.task_dict[task_name])
+                        if (
+                            len(task_ids) > 1
+                            and any(results)
+                            and (not queue_completed or len(results) != len(task_ids))
+                        ):
+                            logger.warning(
+                                f"MaaEnd 日志中的任务「{task_name}」无法确认实例归属，保留同名实例待补跑"
+                            )
+                            continue
+                        if len(task_ids) == 1:
+                            results = [any(results)]
+                        for target_id, completed in zip(task_ids, results):
+                            if completed:
+                                self.task_dict[task_name][target_id] = False
+                                completed_task_names.add(
+                                    self.task_name_map.get(task_name, task_name)
+                                )
 
                     if self.cur_user_config.info.if_quick_config:
                         await self._mark_daily_once_tasks_completed(
