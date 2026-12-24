@@ -16,23 +16,20 @@
 #   You should have received a copy of the GNU Affero General Public License
 #   along with AUTO-MAS. If not, see <https://www.gnu.org/licenses/>.
 
-"""MaaEnd 托管配置，保留原字段名并暴露插件用户集合。"""
+"""MaaEnd 托管配置与旧版字段迁移。"""
 
 from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path as NativePath
-from typing import Annotated, Any, ClassVar, Literal
+from typing import Annotated, ClassVar, Literal
 
-from auto_mas_core import Plugin, ScriptEntry, ui
+from auto_mas_core import DeclarativeBlock, Plugin, PluginBlock, ScriptEntry, ui
 from auto_mas_core.host.config import (
     ConfigCollection,
     ConfigGroup,
-    ExportContext,
-    NodeState,
     Trigger,
     UiVisibility,
-    Virtual,
     collection,
     encrypted,
     trigger,
@@ -40,19 +37,13 @@ from auto_mas_core.host.config import (
     ui_visibility,
     virtual_field,
 )
-from auto_mas_core.host.config_hints import LegacyMarker
 from auto_mas_core.host.config_types import (
     STANDARD_BLOCKED_DIRS,
     FolderPath,
     path_policy,
 )
 from auto_mas_core.host.models_config_shared import none_as
-from pydantic import (
-    Field,
-    SerializationInfo,
-    SerializerFunctionWrapHandler,
-    model_serializer,
-)
+from pydantic import Field, model_validator
 
 from .binding import ScriptTarget
 from .user import MaaEndUserConfig
@@ -64,16 +55,51 @@ MaaEndInstallPath = Annotated[
 
 
 class MaaEndConfig(ScriptEntry):
-    game: Annotated[
-        ScriptTarget, ui(visibility=lambda entry: entry._game_visibility())
-    ] = Field(default_factory=ScriptTarget)
+    # 原生 game 专用于目标绑定，专项字段单独保存。只在游戏管理区块合并展示。
+    ui_blocks = (
+        DeclarativeBlock(("info", "action")),
+        PluginBlock("game", ("game_settings", "game")),
+        DeclarativeBlock(("execution_session", "run", "program_update")),
+    )
 
+    class GameFields(ConfigGroup):
+        controller_type: str = Field(default="", description="控制器类型")
+
+        close_on_manual_stop: Annotated[bool, ui(span=6)] = Field(
+            default=False, description="手动结束任务时关闭游戏"
+        )
+
+        wait_time: Annotated[
+            int,
+            Field(ge=60, le=9999),
+            none_as(60),
+            ui(span=6, show_when={"game_settings.controller_type": ["Win32-Front"]}),
+        ] = Field(default=60, description="启动等待时间（秒）")
+
+        set_resolution: Annotated[
+            bool,
+            ui(span=6, show_when={"game_settings.controller_type": ["Win32-Front"]}),
+        ] = Field(default=False, description="启动时设置分辨率")
+
+        auto_hdr: Annotated[
+            Literal["Unchanged", "Disable", "Enable"],
+            ui(span=6, show_when={"game_settings.controller_type": ["Win32-Front"]}),
+        ] = Field(default="Unchanged", description="启动时的自动 HDR")
+
+    game: ScriptTarget = Field(default_factory=ScriptTarget)
+    game_settings: GameFields = Field(default_factory=GameFields)
+
+    @ui_visibility("game_settings.controller_type")
+    def _controller_visibility(self) -> UiVisibility:
+        return UiVisibility.SHOW if self.info.path else UiVisibility.DISABLE
+
+    @ui_visibility("game.game_id")
     def _game_visibility(self) -> UiVisibility:
         from .binding import ANDROID, PC
 
         return (
             UiVisibility.SHOW
-            if self.Game.ControllerType in (PC, *ANDROID)
+            if self.game_settings.controller_type in (PC, *ANDROID)
             else UiVisibility.HIDE
         )
 
@@ -85,20 +111,41 @@ class MaaEndConfig(ScriptEntry):
 
     @virtual_field("ui.hints")
     def _get_ui_hints(self):
-        from .binding import filter_games
+        from .binding import ANDROID, filter_games
 
-        return filter_games(super()._get_ui_hints(), self)
+        hints = filter_games(super()._get_ui_hints(), self)
+        for hint in hints.get("run", ()):
+            if (
+                hint["field"] == "account_transition_method"
+                and self.game_settings.controller_type not in ANDROID
+            ):
+                hint["options"] = [
+                    option
+                    for option in hint["options"]
+                    if option["value"] != "ExitEmulator"
+                ]
+        order = (
+            "info",
+            "game_settings",
+            "game",
+            "execution_session",
+            "run",
+            "program_update",
+        )
+        return {key: hints[key] for key in order if key in hints} | hints
 
     related_config: ClassVar = {}
 
     class Action(ConfigGroup):
-        import_native: Trigger = trigger(timeout=300, description="导入原生配置")
+        import_native: Annotated[Trigger, ui(action_ref="@header")] = trigger(
+            timeout=300, description="导入原生配置"
+        )
 
     action: Action = Field(default_factory=Action)
 
     @ui_visibility("action.import_native")
     def _import_native_visibility(self) -> UiVisibility:
-        return UiVisibility.SHOW if self.Info.Path else UiVisibility.HIDE
+        return UiVisibility.SHOW if self.info.path else UiVisibility.HIDE
 
     @trigger_field("action.import_native", finish_on_cancel=True)
     async def import_native(self) -> None:
@@ -106,82 +153,47 @@ class MaaEndConfig(ScriptEntry):
 
         await import_native_config(self)
 
-    class GameFields(ConfigGroup):
-        CloseOnFinish: bool = Field(
-            default_factory=lambda: True, description="结束后是否关闭游戏"
-        )
-
-        ControllerType: str = Field(
-            default_factory=lambda: "", description="控制器类型"
-        )
-
-        AutoHDR: Literal["Unchanged", "Disable", "Enable"] = Field(
-            default_factory=lambda: "Unchanged",
-            description="MaaEnd 启动时的自动 HDR 设置",
-        )
-
-        SetResolution: bool = Field(
-            default_factory=lambda: False,
-            description="是否在启动游戏时执行 MaaEnd 分辨率设置预任务",
-        )
-
-        WaitTime: Annotated[int, Field(ge=60, le=9999), none_as(60)] = Field(
-            default_factory=lambda: 60, description="等待时间（秒）"
-        )
-
-    Game: GameFields = Field(default_factory=GameFields)
-
-    class InfoFields(ConfigGroup):
-        Name: str = Field(
+    class InfoFields(ScriptEntry.Info):
+        name: Annotated[str, ui(span=8)] = Field(
             default_factory=lambda: "新 MaaEnd 托管", description="MaaEnd 托管名称"
         )
 
         # 目录切换中断时路径可能暂时不存在，必须保留以便运行前恢复原安装。
-        Path: MaaEndInstallPath = Field(
+        path: Annotated[MaaEndInstallPath, ui(span=16)] = Field(
             default_factory=lambda: None, description="MaaEnd 路径"
         )
 
-    Info: InfoFields = Field(default_factory=InfoFields)
+    info: InfoFields = Field(default_factory=InfoFields)
 
     class RunFields(ConfigGroup):
-        HardTimeLimit: Annotated[int, Field(ge=1, le=9999), none_as(1)] = Field(
-            default_factory=lambda: 120,
-            description="单账号运行总时限（分钟），包含等待和全部重试",
+        account_transition_method: Literal["ExitGame", "NoAction", "ExitEmulator"] = (
+            Field(default="ExitGame", description="账号切换方式")
         )
-
-        IfSaveLogBundle: bool = Field(
-            default_factory=lambda: False,
-            description="任务失败时是否按 MaaEnd 的导出规则打包运行日志",
+        hard_time_limit: Annotated[int, Field(ge=1, le=9999), none_as(1)] = Field(
+            default=120, description="单账号总时限（分钟）"
         )
-
-        LogBundlePath: FolderPath = Field(
-            default_factory=lambda: None,
-            description="任务失败时保存日志包的目录，留空使用 MAS 目录下的 debug/maaend",
+        run_time_limit: Annotated[int, Field(ge=1, le=9999), none_as(1)] = Field(
+            default=10, description="日志停滞超时（分钟）"
         )
-
-        ProxyTimesLimit: Annotated[int, Field(ge=0, le=9999), none_as(0)] = Field(
-            default_factory=lambda: 0, description="每日代理次数限制"
+        run_times_limit: Annotated[int, Field(ge=1, le=9999), none_as(1)] = Field(
+            default=3, description="每阶段最多尝试次数"
         )
-
-        RunTimeLimit: Annotated[int, Field(ge=1, le=9999), none_as(1)] = Field(
-            default_factory=lambda: 10, description="运行超时阈值"
+        proxy_times_limit: Annotated[int, Field(ge=0, le=9999), none_as(0)] = Field(
+            default=0, description="每日代理次数上限"
         )
-
-        RunTimesLimit: Annotated[int, Field(ge=1, le=9999), none_as(1)] = Field(
-            default_factory=lambda: 3, description="运行次数限制"
+        if_save_log_bundle: Annotated[bool, ui(span=8)] = Field(
+            default=False, description="失败时保存日志包"
         )
-
-        TaskTransitionMethod: Literal["NoAction", "ExitGame"] = Field(
-            default_factory=lambda: "NoAction", description="任务切换方式"
-        )
-
         failure_replay_enabled: Annotated[bool, ui(span=8)] = Field(
-            default=False, description="OBS 失败回放"
+            default=False, description="失败时保存 OBS 回放"
         )
+        log_bundle_path: Annotated[
+            FolderPath, ui(span=16, show_when={"run.if_save_log_bundle": [True]})
+        ] = Field(default=None, description="日志包保存目录")
 
-    Run: RunFields = Field(default_factory=RunFields)
+    run: RunFields = Field(default_factory=RunFields)
 
-    @ui_visibility("Run.failure_replay_enabled")
+    @ui_visibility("run.failure_replay_enabled")
     def _failure_replay_visibility(self) -> UiVisibility:
         return (
             UiVisibility.SHOW
@@ -190,36 +202,123 @@ class MaaEndConfig(ScriptEntry):
         )
 
     class UpdateFields(ConfigGroup):
-        TakeoverEnabled: bool = Field(
-            default_factory=lambda: False,
-            description="运行前由 MAS 下载、校验并安装 MaaEnd 官方完整包；不暂停 MXU 自身的更新检查",
+        takeover_enabled: Annotated[bool, ui(span=8)] = Field(
+            default=False, description="运行前由 MAS 更新 MaaEnd"
         )
-        PackageMode: Literal["full", "incremental"] = Field(
-            default="full",
-            description="全量或优先增量；增量有风险，无可信缓存、匹配增量包或校验失败时回退全量",
-        )
-        Channel: Literal["stable", "beta"] = Field(
-            default_factory=lambda: "stable", description="MaaEnd 更新通道"
-        )
-        MirrorChyanCDK: Annotated[str, encrypted()] = Field(
-            default_factory=lambda: "",
-            description="MaaEnd Mirror 酱 CDK，留空使用全局 CDK，无 CDK 使用 GitHub",
-        )
+        channel: Annotated[
+            Literal["stable", "beta"],
+            ui(show_when={"program_update.takeover_enabled": [True]}),
+        ] = Field(default="stable", description="更新通道")
+        package_mode: Annotated[
+            Literal["full", "incremental"],
+            ui(show_when={"program_update.takeover_enabled": [True]}),
+        ] = Field(default="full", description="安装包类型")
+        mirror_chyan_cdk: Annotated[
+            str,
+            encrypted(),
+            ui(
+                secret=True,
+                span=16,
+                show_when={"program_update.takeover_enabled": [True]},
+            ),
+        ] = Field(default="", description="Mirror 酱 CDK")
 
-    Update: UpdateFields = Field(default_factory=UpdateFields)
+    program_update: UpdateFields = Field(default_factory=UpdateFields)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _prepare_input(cls, value):
+        if isinstance(value, dict):
+            game = value.get("game")
+            if value.keys() & {"Info", "Game", "Run", "Update", "UserData"} or (
+                isinstance(game, dict)
+                and game.keys() & cls.GameFields.model_fields.keys()
+            ):
+                value = cls.normalize_payload(value)
+        return super()._prepare_input(value)
 
     @classmethod
     def normalize_payload(cls, data):
         data = deepcopy(data)
         if "UserData" in data:
-            data["users"] = data.pop("UserData")
+            data.setdefault("users", data.pop("UserData"))
         sub = data.get("SubConfigsInfo")
         if isinstance(sub, dict) and "UserData" in sub:
-            sub["users"] = sub.pop("UserData")
-        run_data = data.get("Run")
-        if isinstance(run_data, dict):
-            # 旧字段可能为降级保留；是否进入分身由宿主按当前 Targets 迁移。
-            run_data.pop("ExecutionSession", None)
+            sub.setdefault("users", sub.pop("UserData"))
+        # 已使用小写键的调试版本也要迁移，保留当前显式值和原始绑定。
+        game = data.get("game")
+        if isinstance(game, dict):
+            for field in cls.GameFields.model_fields:
+                if field in game:
+                    data.setdefault("game_settings", {}).setdefault(
+                        field, game.pop(field)
+                    )
+        # 旧键仅在载入时消费，保留已迁移值（包括显式关闭和空字符串）。
+        for old_group, group, keys in (
+            ("Info", "info", {"Name": "name", "Path": "path"}),
+            (
+                "Game",
+                "game_settings",
+                {
+                    "ControllerType": "controller_type",
+                    "WaitTime": "wait_time",
+                    "SetResolution": "set_resolution",
+                    "AutoHDR": "auto_hdr",
+                    "close_on_manual_stop": "close_on_manual_stop",
+                },
+            ),
+            (
+                "Run",
+                "run",
+                {
+                    "HardTimeLimit": "hard_time_limit",
+                    "RunTimeLimit": "run_time_limit",
+                    "RunTimesLimit": "run_times_limit",
+                    "ProxyTimesLimit": "proxy_times_limit",
+                    "IfSaveLogBundle": "if_save_log_bundle",
+                    "LogBundlePath": "log_bundle_path",
+                    "failure_replay_enabled": "failure_replay_enabled",
+                    "account_transition_method": "account_transition_method",
+                },
+            ),
+            (
+                "Update",
+                "program_update",
+                {
+                    "TakeoverEnabled": "takeover_enabled",
+                    "Channel": "channel",
+                    "PackageMode": "package_mode",
+                    "MirrorChyanCDK": "mirror_chyan_cdk",
+                },
+            ),
+        ):
+            legacy = data.pop(old_group, None)
+            if not isinstance(legacy, dict):
+                continue
+            values = data.setdefault(group, {})
+            for old, current in keys.items():
+                if old in legacy:
+                    values.setdefault(current, legacy[old])
+            if old_group == "Run":
+                method = legacy.get("TaskTransitionMethod")
+                if method in ("NoAction", "ExitGame"):
+                    values.setdefault("account_transition_method", method)
+        game = data.get("game") or {}
+        target = game.get("game_id")
+        if target and target != "-":
+            for user in ((data.get("users") or {}).get("data") or {}).values():
+                binding = user.get("game") or {}
+                if str(binding.get("game_id")) == str(target):
+                    binding.update(
+                        game_id="@parent", device_id="-", unavailable_reason=""
+                    )
+        run_data = data.get("run") or {}
+        if (
+            run_data.get("account_transition_method") == "ExitEmulator"
+            and (data.get("game_settings") or {}).get("controller_type")
+            == "Win32-Front"
+        ):
+            run_data["account_transition_method"] = "ExitGame"
         return data
 
     async def _activate_from_payload(self, payload, *, regenerate_uuids=False):
@@ -227,56 +326,34 @@ class MaaEndConfig(ScriptEntry):
             type(self).normalize_payload(payload), regenerate_uuids=regenerate_uuids
         )
 
-    @model_serializer(mode="wrap")
-    def _serialize(
-        self,
-        handler: SerializerFunctionWrapHandler,
-        info: SerializationInfo,
-    ) -> dict[str, Any]:
-        """稳定配置沿用内置版的账号集合键，便于旧版直接读取。"""
-        document = super()._serialize(handler, info)
-        if (
-            info.mode == "json"
-            and ExportContext.from_dump(info.context).audience in ("persist", "export")
-            # JSON 升级用冷态模型导出字段，再按声明的键补入账号集合。
-            and self.activation_state == NodeState.ACTIVE
-            and "users" in document
-        ):
-            document["UserData"] = document.pop("users")
-            # 内置版仍从 UserData 下的旧字段读取。只转换磁盘和导出副本，
-            # 不在运行模型或 API 上维护两套值。
-            for user in document["UserData"]["data"].values():
-                for group, model, old_group in (
-                    ("info", MaaEndUserConfig.InfoFields, "Info"),
-                    ("notify", MaaEndUserConfig.NotifyFields, "Notify"),
-                ):
-                    values = user.get(group, {})
-                    for name, field in model.model_fields.items():
-                        if name not in values:
-                            continue
-                        for marker in field.metadata:
-                            if (
-                                isinstance(marker, LegacyMarker)
-                                and marker.group == old_group
-                                and marker.convert is None
-                            ):
-                                user.setdefault(old_group, {})[marker.name] = (
-                                    values.pop(name)
-                                )
-                                break
-                    if not values:
-                        user.pop(group, None)
-                if "custom_webhooks" in user:
-                    user["Notify_CustomWebhooks"] = user.pop("custom_webhooks")
-        return document
-
     users: ConfigCollection[MaaEndUserConfig] = collection(MaaEndUserConfig)
 
-    class Metadata(ScriptEntry.Info):
-        name: Virtual[str] = None  # pyright: ignore[reportIncompatibleVariableOverride]
 
-    info: Metadata = Field(default_factory=Metadata)  # pyright: ignore[reportIncompatibleVariableOverride]
+@MaaEndConfig.connect(phase="runtime", group="game", field="game_id")
+async def inherit_matching_game(sender, event):
+    """托管改绑后避免账号对同一目标重复申请。"""
+    if sender.game.game_id == "-":
+        return
+    for user in sender.users.values():
+        if user.game.game_id == sender.game.game_id:
+            user.game.game_id = "@parent"
+            user.game.device_id = "-"
+            user.game.unavailable_reason = ""
+            await user.commit()
 
-    @virtual_field("info.name")
-    def plugin_name(self):
-        return self.Info.Name
+
+@MaaEndConfig.connect(phase="runtime", group="game_settings", field="controller_type")
+async def reset_controller_options(sender, event):
+    from .binding import ANDROID, allowed
+
+    if (
+        sender.game_settings.controller_type not in ANDROID
+        and sender.run.account_transition_method == "ExitEmulator"
+    ):
+        sender.run.account_transition_method = "ExitGame"
+        await sender.commit()
+    for owner in [sender, *sender.users.values()]:
+        if not allowed(sender, owner.game.game_id):
+            owner.game.game_id = "-"
+            owner.game.device_id = "-"
+            await owner.commit()

@@ -87,8 +87,8 @@ async def test_collection_signal_preloads_before_reading_options(
         script = scripts[script_id]
         user = script.users[user_id]
         assert await group.drain(timeout=5)
-        assert script.Game.ControllerType == controller
-        assert not hasattr(script.Game, "LaunchMode")
+        assert script.game_settings.controller_type == controller
+        assert not hasattr(script.game, "LaunchMode")
         assert "详细任务：测试关卡名称" in {item.text for item in user.info.tags}
         assert await service.get_options(str(script.uid)) == resources
     finally:
@@ -124,6 +124,6 @@ async def test_bad_legacy_install_path_does_not_block_other_managed_configs(
     )
     await scripts.activate()
 
-    assert scripts[missing].Info.Path is None
-    assert scripts[healthy].Info.Path == install.resolve()
+    assert scripts[missing].info.path is None
+    assert scripts[healthy].info.path == install.resolve()
     assert not probes

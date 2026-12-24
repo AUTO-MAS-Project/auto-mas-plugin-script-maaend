@@ -121,7 +121,7 @@ class MaaEndConfigService:
         self, script: ConfigEntry, *, background_tasks: BackgroundTaskGroup
     ) -> None:
         """托管激活后调度资源预热，由插件的任务组在停用时结束。"""
-        if not isinstance(script, RuntimeMaaEndConfig) or script.Info.Path is None:
+        if not isinstance(script, RuntimeMaaEndConfig) or script.info.path is None:
             return
         self._pending_preloads[script.uid] = script
         if not self._preloading:
@@ -141,7 +141,7 @@ class MaaEndConfigService:
                 script = self._pending_preloads.pop(uid)
                 if script.deleted:
                     continue
-                root = script.Info.Path
+                root = script.info.path
                 if root is None:
                     continue
                 try:
@@ -151,11 +151,11 @@ class MaaEndConfigService:
                     if (
                         resource is not None
                         and self._scripts.get(uid) is script
-                        and script.Info.Path == root
+                        and script.info.path == root
                     ):
                         for user in script.users.values():
                             user.cache_maaend_resource(
-                                resource, script.Game.ControllerType
+                                resource, script.game_settings.controller_type
                             )
                 except Exception:
                     logger.opt(exception=True).warning("MaaEnd 资源预加载失败，已跳过")
@@ -165,12 +165,12 @@ class MaaEndConfigService:
     async def get_options(self, script_id: str) -> dict[str, Any]:
         """读取安装资源，并补充游戏保存的分辨率与显示模式。"""
         script = self._get_script(script_id)
-        root_path = str(script.Info.Path or "").strip()
+        root_path = str(script.info.path or "").strip()
         if not root_path:
             raise ValueError("MaaEnd 路径未配置")
         options = await asyncio.to_thread(get_loaded_maaend_options, Path(root_path))
         for user in script.users.values():
-            user.cache_maaend_resource(options, script.Game.ControllerType)
+            user.cache_maaend_resource(options, script.game_settings.controller_type)
         return options
 
     @staticmethod
@@ -183,12 +183,12 @@ class MaaEndConfigService:
         """按原目录完整透传上游配置，不解释私有格式。"""
         if not isinstance(script, RuntimeMaaEndConfig):
             raise TypeError("托管配置类型错误, 不是 MaaEnd 类型")
-        if script.Info.Path is None:
+        if script.info.path is None:
             raise ReportableError("请先设置 MaaEnd 安装路径")
-        source_directory = script.Info.Path / "config"
+        source_directory = script.info.path / "config"
         source = source_directory.resolve()
         if (
-            source != script.Info.Path.resolve() / "config"
+            source != script.info.path.resolve() / "config"
             or source.is_relative_to(target_directory)
             or target_directory.is_relative_to(source)
             or (target_directory.exists() and not target_directory.is_dir())

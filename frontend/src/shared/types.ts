@@ -4,12 +4,6 @@
 
 import type { ConfigValue } from './fields'
 
-/** `GET /editor/script/{id}`：安装目录。 */
-export type ScriptContext = {
-  path: string | null
-}
-
-
 /** `GET /editor/user/{script}/{user}`：账号页的上下文。 */
 export type UserContext = {
   path: string | null

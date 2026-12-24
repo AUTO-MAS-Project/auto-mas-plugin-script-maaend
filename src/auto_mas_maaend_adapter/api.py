@@ -159,7 +159,7 @@ async def resolve_maaend_log_bundle(
     tags=["Get"],
     summary="获取 MaaEnd 动态选项",
     description=(
-        "先创建 MaaEnd 托管并设置 Info.Path 为已安装的 MaaEnd 目录，"
+        "先创建 MaaEnd 托管并选择已安装的 MaaEnd 目录，"
         "再用该托管的 scriptId 查询动态选项。"
         "根据 controllerTypes 判断控制器协议：Adb 需配置模拟器与实例，"
         "本地 Windows 客户端需配置游戏路径，CloudWeb 使用 MaaEnd 自带的网页外壳。"

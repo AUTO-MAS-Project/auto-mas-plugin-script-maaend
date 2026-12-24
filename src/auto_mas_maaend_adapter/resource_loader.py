@@ -454,13 +454,24 @@ class MaaEndResourceLoader:
                 ],
             }
 
-    def _build_options(self, language: str) -> dict[str, Any]:
-        locale = self._get_locale(language)
-        controller_cases = [
+    def _controller_cases(self) -> list[dict[str, Any]]:
+        return [
             controller
             for controller in self._interface["controller"]
             if controller["type"] in SUPPORTED_CONTROLLER_PROTOCOLS
+            and controller["name"] in ("Win32-Front", "ADB", "CloudADB")
         ]
+
+    def controller_options(self, language: str) -> list[dict[str, str]]:
+        """只返回当前安装公开声明的可用控制器。"""
+        locale = self._locales.get(_normalize_language(language))
+        if locale is None:
+            locale = self._locales.get("en_us") or self._get_locale("zh_cn")
+        return self._localize_options(self._controller_cases(), locale)
+
+    def _build_options(self, language: str) -> dict[str, Any]:
+        locale = self._get_locale(language)
+        controller_cases = self._controller_cases()
         essence_options = self._task_options.get("AutoEssence", {})
         essence_location_cases: list[dict[str, Any]] = []
         # Location 模式使用拆分后的 SelectLocation；旧版仍只有 ChooseLocation。

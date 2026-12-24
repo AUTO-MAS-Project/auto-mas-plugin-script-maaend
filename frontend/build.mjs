@@ -24,7 +24,7 @@ const globals = {
 const external = Object.keys(globals)
 
 const entries = [
-  { name: 'script', entry: resolve(import.meta.dirname, 'src/entries/script.ts') },
+  { name: 'game', entry: resolve(import.meta.dirname, 'src/entries/game.ts') },
   { name: 'user', entry: resolve(import.meta.dirname, 'src/entries/user.ts') },
   { name: 'plan', entry: resolve(import.meta.dirname, 'src/entries/plan.ts') },
 ]

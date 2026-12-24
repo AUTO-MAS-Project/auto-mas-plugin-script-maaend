@@ -145,7 +145,7 @@ class MaaEndSessionMixin:
 
     async def check(self) -> str | None:
         """会话前置检查：MaaEnd 路径必填，且要能起本体才能打开原生界面。"""
-        root_path = self.script_config.Info.Path
+        root_path = self.script_config.info.path
         if root_path is None:
             return "Path未配置，请检查路径设置"
         if not (root_path / "MaaEnd.exe").exists():
@@ -158,7 +158,7 @@ class MaaEndSessionMixin:
         self.maaend_process_manager = ProcessManager()
         self.wait_event = asyncio.Event()
 
-        maaend_root_path = self.script_config.Info.Path
+        maaend_root_path = self.script_config.info.path
         if maaend_root_path is None:
             raise ValueError("Path未配置，请检查路径设置")
         self.maaend_root_path = maaend_root_path
@@ -252,7 +252,7 @@ class MaaEndSessionMixin:
             raise ValueError("MaaEnd 配置文件不是有效对象")
         if self.use_mas_config:
             maaend_set = normalize_maaend_config(
-                maaend_set, self.script_config.Game.ControllerType
+                maaend_set, self.script_config.game_settings.controller_type
             )
         settings = maaend_set.get("settings")
         if not isinstance(settings, dict):
@@ -293,7 +293,7 @@ class MaaEndSessionMixin:
             config_path = self.config_file_path / "mxu-MaaEnd.json"
             maaend_set = _utils_io.read_file(config_path)
             maaend_set = normalize_maaend_config(
-                maaend_set, self.script_config.Game.ControllerType
+                maaend_set, self.script_config.game_settings.controller_type
             )
             _utils_io.write_file(config_path, maaend_set)
             logger.success(f"MaaEnd 配置已保存到: {self.config_file_path}")

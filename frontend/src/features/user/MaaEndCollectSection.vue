@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { taskOptions } from '../../shared/fields'
 import CollectRoutes from './CollectRoutes.vue'
 import { computed } from 'vue'
 import { FieldLabelWithHint, SwitchTile } from '@auto-mas/ui'
@@ -13,7 +14,7 @@ const props = defineProps<{
   t: (key: string, params?: Record<string, number>) => string
 }>()
 const emit = defineEmits<{ save: [field: string, value: ConfigValue] }>()
-const task = computed(() => props.panel.values.value.Task ?? {})
+const task = computed(() => taskOptions(props.panel.values.value.task))
 const save = (field: string, value: ConfigValue) => emit('save', field, value)
 </script>
 

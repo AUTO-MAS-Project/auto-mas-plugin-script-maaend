@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { taskOptions } from '../../shared/fields'
 import { computed, ref } from 'vue'
 import { CalendarOutlined, SettingOutlined } from '@ant-design/icons-vue'
 import { SwitchTile } from '@auto-mas/ui'
@@ -29,7 +30,7 @@ const emit = defineEmits<{
 const inventoryField = ref<InstanceType<typeof InventoryFields>>()
 defineExpose({ hasInvalid: computed(() => Boolean(inventoryField.value?.hasInvalid)) })
 
-const task = computed(() => props.panel.values.value.Task ?? {})
+const task = computed(() => taskOptions(props.panel.values.value.task))
 const info = computed(() => props.panel.values.value.info ?? {})
 const strategy = computed(() => info.value.sanity_strategy ?? props.context.sanityStrategy)
 const sanityMode = computed(() => String(info.value.sanity_mode ?? props.context.sanityMode))

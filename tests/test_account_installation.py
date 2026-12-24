@@ -24,6 +24,8 @@ async def test_independent_account_does_not_close_parent(monkeypatch):
     child = SimpleNamespace(
         device=object(),
         game_start_attempted=True,
+        device_close_pending=False,
+        stopped_manually=False,
         keeps_game_on_finish=False,
         user_config=None,
         user_info=SimpleNamespace(uid=1, info=SimpleNamespace(user_id="default")),

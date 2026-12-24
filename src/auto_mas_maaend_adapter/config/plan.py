@@ -20,7 +20,6 @@
 
 from __future__ import annotations
 
-import calendar
 from copy import deepcopy
 from datetime import datetime
 from typing import Annotated, Any, Literal, Optional
@@ -28,8 +27,6 @@ from typing import Annotated, Any, Literal, Optional
 from auto_mas_core import PlanEntry
 from auto_mas_core.host.config import (
     ConfigGroup,
-    Virtual,
-    virtual_field,
 )
 from auto_mas_core.host.config_types import JsonDictString, JsonListString
 from auto_mas_core.host.models_config_shared import (
@@ -37,7 +34,23 @@ from auto_mas_core.host.models_config_shared import (
     schema_model,
 )
 from auto_mas_core.host.utils import constants as _utils_constants
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic.alias_generators import to_pascal, to_snake
+
+_WEEKDAYS = (
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+)
+_LEGACY_SLOTS = (
+    "ALL",
+    *_WEEKDAYS,
+    *(f"Day{i}" for i in range(1, schema_model.PLAN_ROTATE_DAYS_MAX + 1)),
+)
 
 
 class PlanDaysConfig(PlanEntry):
@@ -45,24 +58,24 @@ class PlanDaysConfig(PlanEntry):
 
     @staticmethod
     def day_group_of(day: str) -> str | None:
-        if day in calendar.day_name:
+        if day in _WEEKDAYS:
             return day
         if day.isdigit() and 1 <= int(day) <= schema_model.PLAN_ROTATE_DAYS_MAX:
             return f"Day{int(day)}"
         return None
 
     def rotate_days(self) -> int:
-        return getattr(self, "Info").RotateDays
+        return self.info.rotate_days
 
     def rotate_group(self, now: datetime) -> str:
-        return f"Day{now.date().toordinal() % self.rotate_days() + 1}"
+        return f"day_{now.date().toordinal() % self.rotate_days() + 1}"
 
     def current_group(self, now: datetime) -> str:
-        mode = getattr(self, "Info").Mode
+        mode = self.info.mode
         if mode == "ALL":
-            return "ALL"
+            return "all"
         if mode == "Weekly":
-            return now.strftime("%A")
+            return _WEEKDAYS[now.weekday()].lower()
         if mode == "Rotate":
             return self.rotate_group(now)
         raise ValueError("非法的计划表模式")
@@ -72,23 +85,27 @@ class WeeklyKeyPlan(PlanDaysConfig):
     def get_current_key(self, now: datetime | None = None):
         key = getattr(
             self, self.current_group(now or datetime.now(tz=_utils_constants.UTC4))
-        ).Key
-        return key.model_dump(exclude_none=True)
+        ).key
+        # 上游 PI 使用原始选项名称，配置键的转换只到这一层。
+        return {
+            to_pascal(name): value
+            for name, value in key.model_dump(exclude_none=True).items()
+        }
 
 
 class MaaEndAutoEssencePlanKey(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    SanityTaskType: Literal["Essence"] = Field(
+    sanity_task_type: Literal["Essence"] = Field(
         default="Essence", description="基质刷取任务类型"
     )
-    AutoEssenceSpecifiedLocation: str = Field(
+    auto_essence_specified_location: str = Field(
         default="", description="基质刷取指定地点"
     )
-    AutoEssenceMenu: Optional[Literal["Random", "Location", "Target"]] = Field(
+    auto_essence_menu: Optional[Literal["Random", "Location", "Target"]] = Field(
         default=None, description="基质刷取模式"
     )
-    AutoEssenceTargetWeapons: list[str] = Field(
+    auto_essence_target_weapons: list[str] = Field(
         default_factory=list, description="基质目标武器 ID 列表"
     )
 
@@ -96,21 +113,21 @@ class MaaEndAutoEssencePlanKey(BaseModel):
 class MaaEndProtocolSpacePlanKey(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    SanityTaskType: Literal[
+    sanity_task_type: Literal[
         "OperatorProgression", "WeaponProgression", "CrisisDrills"
     ] = Field(default="OperatorProgression", description="协议空间任务类型")
-    OperatorProgression: Literal["OperatorEXP", "Promotions", "T-Creds", "SkillUp"] = (
+    operator_progression: Literal["OperatorEXP", "Promotions", "T-Creds", "SkillUp"] = (
         Field(default="OperatorEXP", description="干员养成任务")
     )
-    WeaponProgression: Literal["WeaponEXP", "WeaponTune"] = Field(
+    weapon_progression: Literal["WeaponEXP", "WeaponTune"] = Field(
         default="WeaponEXP", description="武器养成任务"
     )
-    CrisisDrills: str = Field(
+    crisis_drills: str = Field(
         default="AdvancedProgression1",
         description="危境预演任务，由 MaaEnd 声明",
         min_length=1,
     )
-    RewardsSetOption: Literal["RewardsSetA", "RewardsSetB"] = Field(
+    rewards_set_option: Literal["RewardsSetA", "RewardsSetB"] = Field(
         default="RewardsSetA", description="奖励组选项"
     )
 
@@ -122,41 +139,41 @@ MaaEndPlanKey = MaaEndProtocolSpacePlanKey | MaaEndAutoEssencePlanKey
 class MaaEndDayOverrides(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    IfProtocolSpace: Optional[bool] = None
+    if_protocol_space: Optional[bool] = None
     sanity_strategy: Optional[Literal["Inventory", "MAS", "Native"]] = None
-    ProtocolSpaceObtainModeClaim: Optional[str] = None
-    IfAutoUseSpMedication: Optional[bool] = None
-    SupplyPlanLimits: Optional[JsonDictString] = None
-    IfAutoEssence: Optional[bool] = None
+    protocol_space_obtain_mode_claim: Optional[str] = None
+    if_auto_use_sp_medication: Optional[bool] = None
+    supply_plan_limits: Optional[JsonDictString] = None
+    if_auto_essence: Optional[bool] = None
 
-    IfDijiangRewards: Optional[bool] = None
-    IfDeliveryJobs: Optional[bool] = None
-    IfSellProduct: Optional[bool] = None
-    IfAutoStockpile: Optional[bool] = None
-    IfAutoStockStaple: Optional[bool] = None
-    IfAutoSell: Optional[bool] = None
-    IfVisitFriends: Optional[bool] = None
-    IfCreditShoppingN2: Optional[bool] = None
-    IfAutoEcoFarm: Optional[bool] = None
-    IfEnvironmentMonitoring: Optional[bool] = None
-    IfTrialOfSwordmancy: Optional[bool] = None
-    IfDailyRewards: Optional[bool] = None
-    IfResourceRecycleStation: Optional[bool] = None
-    IfPullCountCalculator: Optional[bool] = None
+    if_dijiang_rewards: Optional[bool] = None
+    if_delivery_jobs: Optional[bool] = None
+    if_sell_product: Optional[bool] = None
+    if_auto_stockpile: Optional[bool] = None
+    if_auto_stock_staple: Optional[bool] = None
+    if_auto_sell: Optional[bool] = None
+    if_visit_friends: Optional[bool] = None
+    if_credit_shopping_n2: Optional[bool] = None
+    if_auto_eco_farm: Optional[bool] = None
+    if_environment_monitoring: Optional[bool] = None
+    if_trial_of_swordmancy: Optional[bool] = None
+    if_daily_rewards: Optional[bool] = None
+    if_resource_recycle_station: Optional[bool] = None
+    if_pull_count_calculator: Optional[bool] = None
 
-    IfAutoCollect: Optional[bool] = None
-    AutoCollectMode: Optional[Literal["Distributed", "Concentrated"]] = None
-    AutoCollectRoutes: Optional[list[str]] = None
-    AutoCollectCommonRoutes: Optional[list[str]] = None
+    if_auto_collect: Optional[bool] = None
+    auto_collect_mode: Optional[Literal["Distributed", "Concentrated"]] = None
+    auto_collect_routes: Optional[list[str]] = None
+    auto_collect_common_routes: Optional[list[str]] = None
 
-    IfSeizeDeliveryJobs: Optional[bool] = None
-    SeizeDeliveryJobsReward: Optional[Annotated[float, Field(ge=0, le=9999)]] = None
-    SeizeDeliveryJobsCommissionSource: Optional[
+    if_seize_delivery_jobs: Optional[bool] = None
+    seize_delivery_jobs_reward: Optional[Annotated[float, Field(ge=0, le=9999)]] = None
+    seize_delivery_jobs_commission_source: Optional[
         Literal["Unlimited", "WulingCity", "TestArea"]
     ] = None
-    DailyOnceTasks: Optional[JsonListString] = None
+    daily_once_tasks: Optional[JsonListString] = None
 
-    @field_validator("DailyOnceTasks", "SupplyPlanLimits", mode="wrap")
+    @field_validator("daily_once_tasks", "supply_plan_limits", mode="wrap")
     @classmethod
     def validate_override_json(cls, value, handler):
         # 宿主会将非法 JSON 替换为空容器，覆写时这会清空账号配置。
@@ -168,100 +185,100 @@ class MaaEndDayOverrides(BaseModel):
 
 class MaaEndPlanConfig(WeeklyKeyPlan):
     class ALLFields(ConfigGroup):
-        Key: MaaEndPlanKey = Field(
+        key: MaaEndPlanKey = Field(
             description="MaaEnd 计划表专项 key",
             default_factory=MaaEndProtocolSpacePlanKey,
         )
-        Overrides: MaaEndDayOverrides = Field(
+        overrides: MaaEndDayOverrides = Field(
             default_factory=MaaEndDayOverrides, description="按日任务与参数覆写"
         )
 
-    ALL: ALLFields = Field(default_factory=ALLFields)
+    all: ALLFields = Field(default_factory=ALLFields)
 
     class FridayFields(ALLFields):
         pass
 
-    Friday: FridayFields = Field(default_factory=FridayFields)
+    friday: FridayFields = Field(default_factory=FridayFields)
 
-    Day1: ALLFields = Field(default_factory=ALLFields)
-    Day2: ALLFields = Field(default_factory=ALLFields)
-    Day3: ALLFields = Field(default_factory=ALLFields)
-    Day4: ALLFields = Field(default_factory=ALLFields)
-    Day5: ALLFields = Field(default_factory=ALLFields)
-    Day6: ALLFields = Field(default_factory=ALLFields)
-    Day7: ALLFields = Field(default_factory=ALLFields)
-    Day8: ALLFields = Field(default_factory=ALLFields)
-    Day9: ALLFields = Field(default_factory=ALLFields)
-    Day10: ALLFields = Field(default_factory=ALLFields)
-    Day11: ALLFields = Field(default_factory=ALLFields)
-    Day12: ALLFields = Field(default_factory=ALLFields)
-    Day13: ALLFields = Field(default_factory=ALLFields)
-    Day14: ALLFields = Field(default_factory=ALLFields)
-    Day15: ALLFields = Field(default_factory=ALLFields)
-    Day16: ALLFields = Field(default_factory=ALLFields)
-    Day17: ALLFields = Field(default_factory=ALLFields)
-    Day18: ALLFields = Field(default_factory=ALLFields)
-    Day19: ALLFields = Field(default_factory=ALLFields)
-    Day20: ALLFields = Field(default_factory=ALLFields)
-    Day21: ALLFields = Field(default_factory=ALLFields)
-    Day22: ALLFields = Field(default_factory=ALLFields)
-    Day23: ALLFields = Field(default_factory=ALLFields)
-    Day24: ALLFields = Field(default_factory=ALLFields)
-    Day25: ALLFields = Field(default_factory=ALLFields)
-    Day26: ALLFields = Field(default_factory=ALLFields)
-    Day27: ALLFields = Field(default_factory=ALLFields)
-    Day28: ALLFields = Field(default_factory=ALLFields)
-    Day29: ALLFields = Field(default_factory=ALLFields)
-    Day30: ALLFields = Field(default_factory=ALLFields)
-    Day31: ALLFields = Field(default_factory=ALLFields)
+    day_1: ALLFields = Field(default_factory=ALLFields)
+    day_2: ALLFields = Field(default_factory=ALLFields)
+    day_3: ALLFields = Field(default_factory=ALLFields)
+    day_4: ALLFields = Field(default_factory=ALLFields)
+    day_5: ALLFields = Field(default_factory=ALLFields)
+    day_6: ALLFields = Field(default_factory=ALLFields)
+    day_7: ALLFields = Field(default_factory=ALLFields)
+    day_8: ALLFields = Field(default_factory=ALLFields)
+    day_9: ALLFields = Field(default_factory=ALLFields)
+    day_10: ALLFields = Field(default_factory=ALLFields)
+    day_11: ALLFields = Field(default_factory=ALLFields)
+    day_12: ALLFields = Field(default_factory=ALLFields)
+    day_13: ALLFields = Field(default_factory=ALLFields)
+    day_14: ALLFields = Field(default_factory=ALLFields)
+    day_15: ALLFields = Field(default_factory=ALLFields)
+    day_16: ALLFields = Field(default_factory=ALLFields)
+    day_17: ALLFields = Field(default_factory=ALLFields)
+    day_18: ALLFields = Field(default_factory=ALLFields)
+    day_19: ALLFields = Field(default_factory=ALLFields)
+    day_20: ALLFields = Field(default_factory=ALLFields)
+    day_21: ALLFields = Field(default_factory=ALLFields)
+    day_22: ALLFields = Field(default_factory=ALLFields)
+    day_23: ALLFields = Field(default_factory=ALLFields)
+    day_24: ALLFields = Field(default_factory=ALLFields)
+    day_25: ALLFields = Field(default_factory=ALLFields)
+    day_26: ALLFields = Field(default_factory=ALLFields)
+    day_27: ALLFields = Field(default_factory=ALLFields)
+    day_28: ALLFields = Field(default_factory=ALLFields)
+    day_29: ALLFields = Field(default_factory=ALLFields)
+    day_30: ALLFields = Field(default_factory=ALLFields)
+    day_31: ALLFields = Field(default_factory=ALLFields)
 
-    class InfoFields(ConfigGroup):
-        RotateDays: Annotated[int, Field(ge=1, le=31)] = Field(
+    class InfoFields(PlanEntry.Info):
+        rotate_days: Annotated[int, Field(ge=1, le=31)] = Field(
             default=7, description="多天轮换天数"
         )
-        Mode: Literal["ALL", "Weekly", "Rotate"] = Field(
+        mode: Literal["ALL", "Weekly", "Rotate"] = Field(
             description="计划表模式", default_factory=lambda: "ALL"
         )
 
-        Name: str = Field(
+        name: str = Field(
             description="计划表名称", default_factory=lambda: "新 MaaEnd 计划表"
         )
 
-    Info: InfoFields = Field(default_factory=InfoFields)
+    info: InfoFields = Field(default_factory=InfoFields)
 
     class MondayFields(ALLFields):
         pass
 
-    Monday: MondayFields = Field(default_factory=MondayFields)
+    monday: MondayFields = Field(default_factory=MondayFields)
 
     class SaturdayFields(ALLFields):
         pass
 
-    Saturday: SaturdayFields = Field(default_factory=SaturdayFields)
+    saturday: SaturdayFields = Field(default_factory=SaturdayFields)
 
     class SundayFields(ALLFields):
         pass
 
-    Sunday: SundayFields = Field(default_factory=SundayFields)
+    sunday: SundayFields = Field(default_factory=SundayFields)
 
     class ThursdayFields(ALLFields):
         pass
 
-    Thursday: ThursdayFields = Field(default_factory=ThursdayFields)
+    thursday: ThursdayFields = Field(default_factory=ThursdayFields)
 
     class TuesdayFields(ALLFields):
         pass
 
-    Tuesday: TuesdayFields = Field(default_factory=TuesdayFields)
+    tuesday: TuesdayFields = Field(default_factory=TuesdayFields)
 
     class WednesdayFields(ALLFields):
         pass
 
-    Wednesday: WednesdayFields = Field(default_factory=WednesdayFields)
+    wednesday: WednesdayFields = Field(default_factory=WednesdayFields)
 
     def get_current_overrides(self, now: datetime | None = None) -> dict[str, Any]:
         group = self.current_group(now or datetime.now(tz=_utils_constants.UTC4))
-        return getattr(self, group).Overrides.model_dump(exclude_none=True)
+        return getattr(self, group).overrides.model_dump(exclude_none=True)
 
     @classmethod
     def normalize_payload(cls, data):
@@ -274,25 +291,32 @@ class MaaEndPlanConfig(WeeklyKeyPlan):
                 group = cls.day_group_of(str(day))
                 if group is not None:
                     normalized_data[group] = value
-        for group in ["ALL", *calendar.day_name, *(f"Day{i}" for i in range(1, 32))]:
-            group_data = normalized_data.get(group)
-            if isinstance(group_data, dict):
-                normalized_data[group] = {"Key": normalize_maaend_plan_key(group_data)}
-                if "Overrides" in group_data:
-                    normalized_data[group]["Overrides"] = group_data["Overrides"]
+        info = normalized_data.pop("Info", None)
+        if isinstance(info, dict):
+            current = normalized_data.setdefault("info", {})
+            for name, value in info.items():
+                current.setdefault(to_snake(name), value)
+        for group in _LEGACY_SLOTS:
+            old = normalized_data.pop(group, None)
+            if not isinstance(old, dict):
+                continue
+            target = normalized_data.setdefault(to_snake(group), {})
+            key = normalize_maaend_plan_key(old)
+            target.setdefault("key", {to_snake(k): v for k, v in key.items()})
+            if "Overrides" in old:
+                target.setdefault(
+                    "overrides", {to_snake(k): v for k, v in old["Overrides"].items()}
+                )
         return normalized_data
 
+    @model_validator(mode="before")
+    @classmethod
+    def _prepare_input(cls, value):
+        if isinstance(value, dict) and value.keys() & {"Info", "Days", *_LEGACY_SLOTS}:
+            value = cls.normalize_payload(value)
+        return super()._prepare_input(value)
+
     async def _activate_from_payload(self, payload, *, regenerate_uuids=False):
-        """先迁移历史载荷，再交给配置框架激活节点与嵌套集合。"""
         await super()._activate_from_payload(
             type(self).normalize_payload(payload), regenerate_uuids=regenerate_uuids
         )
-
-    class Metadata(PlanEntry.Info):
-        name: Virtual[str] = None  # pyright: ignore[reportIncompatibleVariableOverride]
-
-    info: Metadata = Field(default_factory=Metadata)  # pyright: ignore[reportIncompatibleVariableOverride]
-
-    @virtual_field("info.name")
-    def plugin_name(self):
-        return self.Info.Name

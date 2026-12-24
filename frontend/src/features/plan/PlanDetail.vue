@@ -220,9 +220,10 @@ function toggleDaily(name: string, checked: boolean) {
             <p v-if="!customRoutes && !resources?.autoCollectGroups.length" class="maaend-hint">{{ t('routesUnavailable') }}</p>
           </template>
           <template v-else-if="active === 'SeizeDeliveryJobs'">
-            <OverrideField :title="t('SeizeDeliveryJobsReward')" :overridden="data.SeizeDeliveryJobsReward != null"
+            <OverrideField :title="t('SeizeDeliveryJobsReward.label')" :overridden="data.SeizeDeliveryJobsReward != null"
               :disabled="disabled" :t="t" @toggle="save('SeizeDeliveryJobsReward', $event ? 15.9 : null)">
-              <a-input-number class="override-input" :aria-label="t('SeizeDeliveryJobsReward')"
+              <a-input-number class="override-input" :aria-label="t('SeizeDeliveryJobsReward.label')"
+                :addon-after="t('SeizeDeliveryJobsReward.unit')"
                 :value="rewardDraft === undefined ? data.SeizeDeliveryJobsReward : rewardDraft"
                 :aria-invalid="invalidReward"
                 :status="invalidReward ? 'error' : undefined" :step="0.1" :disabled="disabled"
