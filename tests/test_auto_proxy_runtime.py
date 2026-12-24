@@ -1041,6 +1041,250 @@ async def test_update_progress_queue_finishes_and_keeps_terminal_result(
     assert user.status == ("已取消" if stopped else "完成")
 
 
+@pytest.mark.parametrize(
+    ("case", "policy"),
+    [
+        ("full_with_later", "仅失败时"),
+        ("full_single", "仅失败时"),
+        ("full_single", "任何时刻"),
+        ("full_single", "不推送"),
+        ("partial_failure", "仅失败时"),
+        ("ordinary", "仅失败时"),
+        ("ordinary", "任何时刻"),
+        ("update_cancel", "仅失败时"),
+    ],
+)
+async def test_update_failure_reports_account_tasks_and_blocked_accounts(
+    installation, runtime, monkeypatch, case, policy
+):
+    from app.core import Config
+    from app.core.notify.content import render_for_target
+    from app.execution_session.rpc_bridge import pack_payload, unpack_payload
+    from app.models.config.queue import Webhook
+    from app.models.config.setting import GlobalConfig
+    from app.models.notification.channel import DispatchResult
+
+    from auto_mas_maaend_adapter import update_takeover
+
+    root = installation
+    setting = GlobalConfig.build(
+        payload={
+            "Notify": {
+                "SendTaskResultTime": policy,
+                "IfSendStatistic": False,
+                "IfPushPlyer": True,
+            }
+        }
+    )
+    await setting.activate()
+    webhook_uid = setting.Notify_CustomWebhooks.add(
+        Webhook,
+        payload={
+            "Info": {"Name": "fixture-report"},
+            "Data": {
+                "Url": "https://fixture.invalid/never-send",
+                "Template": '{"title": "{title}", "content": "{content}"}',
+            },
+        },
+    )
+    await setting.Notify_CustomWebhooks.commit()
+    monkeypatch.setattr(Config, "setting", setting)
+
+    active = {"Info": {"IfQuickConfig": False, "RemainedDay": 2}}
+    accounts = (
+        [
+            {"Info": {"IfQuickConfig": False, "Status": False}},
+            active,
+            active,
+        ]
+        if case == "full_with_later"
+        else [active, active]
+        if case == "update_cancel"
+        else [active]
+    )
+    runner = await _build_task(root, accounts)
+    _write_queue(root, runner, ("AutoEssence",))
+
+    sent, reports = [], []
+    real_push = type(expander.Notify).push_proxy_result.__get__(expander.Notify)
+
+    async def send_payload(payload, targets, **kwargs):
+        sent.append((payload, tuple(targets)))
+        return DispatchResult()
+
+    async def observe_report(**kwargs):
+        reports.append(kwargs["report"])
+        return await real_push(**kwargs)
+
+    # Keep actual notification policy, payload construction and selection;
+    # substitute only the last transport. The fixture's local toast is fake.
+    monkeypatch.setattr(expander.Notify, "dispatch", send_payload)
+    monkeypatch.setattr(expander.Notify, "push_proxy_result", observe_report)
+    monkeypatch.setattr(expander.Publisher, "send", AsyncMock())
+    monkeypatch.setattr(
+        auto_proxy,
+        "update_maaend_after_stage",
+        update_takeover.update_maaend_after_stage,
+    )
+    loop = asyncio.get_running_loop()
+    waiting = asyncio.Event()
+    state = {}
+
+    def running_mxu(executable):
+        if case == "update_cancel":
+            loop.call_soon_threadsafe(waiting.set)
+            return [state["process"]]
+        return []
+
+    monkeypatch.setattr(update_takeover, "_find_executable_processes", running_mxu)
+    monkeypatch.setattr(
+        update_takeover,
+        "_run_update_session",
+        AsyncMock(side_effect=AssertionError("no actual update process")),
+    )
+
+    async def stage(worker, offsets):
+        process = SimpleNamespace(
+            pid=10,
+            returncode=None if case == "update_cancel" else 0,
+            stdout=asyncio.StreamReader(),
+        )
+        manager = worker.maaend_process_manager
+        manager.launched_process = process
+        state["process"] = process
+
+        async def stop_process():
+            process.returncode = -1
+
+        manager.kill.side_effect = stop_process
+        for task in runtime.launches[-1]:
+            name = task["taskName"]
+            status = "失败" if case == "partial_failure" else "完成"
+            process.stdout.feed_data(
+                f"任务开始: {name}\n任务{status}: {name}\n".encode()
+            )
+        process.stdout.feed_eof()
+
+        if case != "ordinary":
+            log = root / "debug/2026-12-09-1.log"
+            log.parent.mkdir(exist_ok=True)
+            lines = [
+                "2026-12-09 04:59:29 INFO [App] 已保存待安装更新信息: v3.5.0-beta.4",
+                "2026-12-09 05:36:58 INFO [App] 开始安装更新: MaaEnd.zip",
+            ]
+            if case != "update_cancel":
+                lines.append(
+                    "2026-12-09 05:37:20 ERROR [App] 更新安装失败: fixture permission denied"
+                )
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        await _WAIT_MAAEND_STAGE(worker, offsets)
+
+    monkeypatch.setattr(auto_proxy.AutoProxyTask, "_wait_maaend_stage", stage)
+    if case == "update_cancel":
+        runner.start()
+        try:
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+        finally:
+            await asyncio.wait_for(runner.stop(), timeout=5)
+    else:
+        await asyncio.wait_for(runner.run(), timeout=10)
+
+    assert len(runtime.launches) == 1
+    users = runner.script_info.user_list
+    first_index = 1 if case == "full_with_later" else 0
+    first = users[first_index]
+    config = list(runner.script_config.users.values())[first_index]
+    history = [call.args[0] for call in History.record.await_args_list]
+    if case in ("full_single", "full_with_later"):
+        # Account game result is complete in reports, but full workflow and
+        # scheduling counters keep their original failure/rollback semantics.
+        assert first.status == "异常"
+        assert config.Data.ProxyTimes == 0
+        assert config.Data.LastProxyStatus == "失败"
+        assert config.info.remained_day == 2
+        assert "游戏任务已完成" in first.result
+        assert "MXU 日志报告安装失败" in first.result
+        assert "游戏任务已完成" in runner.script_info.result
+        assert runner.script_info.status == "异常"
+        assert "安装状态未确认" in str(runner.error)
+        assert any(r.status == "success" for r in history)
+        assert any(r.status == "error" and "更新" in r.message for r in history)
+        if case == "full_with_later":
+            assert users[0].status == "跳过"
+            assert "用户已禁用" in users[0].result
+            assert users[2].status == "跳过"
+            assert "安装状态未确认" in users[2].result
+            assert "未执行" in users[2].result
+            assert (reports[0].completed_count, reports[0].uncompleted_count) == (1, 1)
+            assert len(sent) == 1
+            assert "游戏任务已完成" in sent[0][0].text
+            assert "安装状态未确认" in sent[0][0].text
+        else:
+            # The actual transport must receive exactly one error notification
+            # in both sending modes, with true 1/0 account counts.
+            assert not reports
+            assert len(sent) == int(policy != "不推送")
+            if sent:
+                payload = sent[0][0]
+                assert "更新失败" in payload.title
+                assert "游戏任务已完成" in payload.text
+                assert "已完成用户数：1" in payload.text
+                assert "未完成用户数：0" in payload.text
+                assert "更新失败" in payload.summary.title
+                assert payload.summary.text == "已完成用户数：1，未完成用户数：0"
+                # dev6 uses this actual serialization between the plugin and
+                # host. Exercise deferred HTML + summary + full text.
+                payload = unpack_payload(pack_payload(payload))
+                assert "MaaEnd 更新失败" in payload.html
+                assert "账号游戏任务已完成" in payload.html
+                assert "MXU 日志报告安装失败" in payload.html
+                targets = sent[0][1]
+                assert len(targets) == 1
+                channel_targets = [t for _, t in targets[0].channels]
+                webhook_target = next(
+                    t for t in channel_targets if t.id.endswith(str(webhook_uid))
+                )
+                rendered = render_for_target(
+                    payload,
+                    webhook_target.capabilities,
+                    summary_policy=webhook_target.summary_policy,
+                    use_summary_title=webhook_target.use_summary_title,
+                )
+                assert rendered.format == "text"
+                assert "更新失败" in rendered.title
+                assert "MXU 日志报告安装失败" in rendered.content
+                assert "已完成用户数：1，未完成用户数：0" in rendered.content
+                system_target = next(t for t in channel_targets if t.is_local)
+                compact = render_for_target(
+                    payload,
+                    system_target.capabilities,
+                    summary_policy=system_target.summary_policy,
+                    use_summary_title=system_target.use_summary_title,
+                )
+                assert "更新失败" in compact.title
+                assert "已完成用户数：1，未完成用户数：0" in compact.content
+    elif case == "partial_failure":
+        assert first.status == "异常"
+        assert config.Data.ProxyTimes == 0
+        assert "游戏任务已完成" not in first.result
+        assert "MXU 日志报告安装失败" in first.result
+        assert (reports[0].completed_count, reports[0].uncompleted_count) == (0, 1)
+        assert len(sent) == 1
+    elif case == "ordinary":
+        assert first.status == "完成"
+        assert config.Data.ProxyTimes == 1
+        assert runner.error is None
+        assert (reports[0].completed_count, reports[0].uncompleted_count) == (1, 0)
+        assert len(sent) == int(policy == "任何时刻")
+    else:
+        assert first.status == "已取消"
+        assert config.Data.ProxyTimes == 0
+        assert "MaaEnd 更新被中止" in first.result
+        assert "游戏任务已完成" not in first.result
+        assert "安装状态未确认" not in users[1].result
+
+
 @pytest.mark.parametrize("failure", ["swapped_install", "invalid_interface"])
 async def test_recovery_restores_install_and_previous_native_queue_before_check(
     installation, runtime, failure
