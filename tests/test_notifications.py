@@ -1,5 +1,6 @@
 """推送报错截图时跳过物品识别诊断图。"""
 
+import json
 import os
 from pathlib import Path
 
@@ -102,3 +103,24 @@ def test_mas_saved_diagnostic_paths_are_still_attached(tmp_path: Path):
     )
 
     assert _marks(images) == [b"mas-shot"]
+
+
+def test_inventory_report_omits_account_exp(tmp_path):
+    from auto_mas_maaend_adapter.inventory_report import (
+        InventoryReport,
+        load_account_exp_names,
+    )
+
+    catalog = tmp_path / "data/IconRecognition/recognition_items.json"
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text(
+        json.dumps({"exp": {"name": "行动资历", "categoryType": "AdventureExp"}}),
+        encoding="utf-8",
+    )
+    report = InventoryReport(
+        {"协议空间"}, excluded_items=load_account_exp_names(tmp_path, {})
+    )
+    report.select("任务开始: 协议空间")
+
+    assert report.select("获得以下物品：行动资历×500") is None
+    assert report.select("协议圆盘×2") is not None

@@ -165,13 +165,38 @@ class TaskRewardReport:
         return entries
 
 
+def load_account_exp_names(
+    root: Path | None, item_labels: Mapping[str, str]
+) -> set[str]:
+    """账号经验（行动资历）的物品名；它随刷取附带获得，不算养成材料。"""
+
+    if root is None:
+        return set()
+    try:
+        catalog = read_dict_file(root / "data/IconRecognition/recognition_items.json")
+    except (ConfigCorruptedError, OSError) as error:
+        logger.warning(f"读取 MaaEnd 物品目录失败，材料通知不过滤账号经验：{error}")
+        return set()
+    return {
+        name
+        for item_id, metadata in catalog.items()
+        if isinstance(metadata, dict) and metadata.get("categoryType") == "AdventureExp"
+        for name in (metadata.get("name"), item_labels.get(item_id))
+        if isinstance(name, str) and name
+    }
+
+
 class InventoryReport:
     """仅收集协议空间范围内的获得和上游状态，忽略全量库存。"""
 
     def __init__(
-        self, task_names: set[str], status_messages: set[str] | None = None
+        self,
+        task_names: set[str],
+        status_messages: set[str] | None = None,
+        excluded_items: set[str] | None = None,
     ) -> None:
         self.task_names = task_names
+        self.excluded_items = excluded_items or set()
         self.status_messages = status_messages or set()
         self.in_protocol_space = False
         self.section = ""
@@ -210,6 +235,9 @@ class InventoryReport:
             return f"上游报告：{text}\n{timestamp}"
         elif not re.search(r"×\s*\d+", text):
             self.section = ""
+            return None
+        items = _gain_items(text) if self.section else None
+        if items and all(name in self.excluded_items for name, _ in items):
             return None
         if self.section and text:
             stamp = re.match(r"^\[([^\]]+)\]", line)

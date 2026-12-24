@@ -91,6 +91,7 @@ from .inventory_report import (
     InventoryReport,
     TaskRewardReport,
     inventory_resolve,
+    load_account_exp_names,
     load_reward_groups,
     merge_gain_entries,
 )
@@ -3381,6 +3382,9 @@ class AutoProxyTask(AutoProxyWorker):
                 if task_name == "ProtocolSpace"
             },
             status_messages=self.inventory_status_messages,
+            excluded_items=load_account_exp_names(
+                self.maaend_root_path, self.reward_item_labels
+            ),
         )
         lines: list[str] = []
 
