@@ -204,6 +204,7 @@
   "plugins.maaend_adapter.panel.basicServerPlaceholder": "Select a login server",
   "plugins.maaend_adapter.panel.servers": "Servers available in this installation",
   "plugins.maaend_adapter.panel.cloudWebAccountHint": "Tasks use the account signed in to the cloud web shell. Sign in there with the account you want to use and leave the Account ID here blank.",
+  "plugins.maaend_adapter.panel.emulatorNotSelected": "The script has an emulator selected, but this account does not, so the script's emulator will not be used automatically. To use it, select the option above to inherit the script's device.",
   "plugins.maaend_adapter.panel.refresh": "Refresh",
   "plugins.maaend_adapter.panel.basicInfo": "Basic info",
   "plugins.maaend_adapter.panel.configureNative": "Open the MaaEnd config window",

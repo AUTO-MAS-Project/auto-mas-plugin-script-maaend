@@ -204,6 +204,7 @@
   "plugins.maaend_adapter.panel.basicServerPlaceholder": "Välj en inloggningsserver",
   "plugins.maaend_adapter.panel.servers": "Servrar tillgängliga i denna installation",
   "plugins.maaend_adapter.panel.cloudWebAccountHint": "Uppgifter använder kontot inloggat på molnet webbskalet. Logga in där med det konto du vill använda och lämna konto-ID här tomt.",
+  "plugins.maaend_adapter.panel.emulatorNotSelected": "Skriptet har en vald emulator, men det här kontot har ingen. Skriptets emulator används därför inte automatiskt. Välj alternativet ovan för att ärva skriptets enhet om du vill använda den.",
   "plugins.maaend_adapter.panel.refresh": "Uppdatera",
   "plugins.maaend_adapter.panel.basicInfo": "Grundläggande info",
   "plugins.maaend_adapter.panel.configureNative": "Öppna MaaEnd-konfigfönstret",

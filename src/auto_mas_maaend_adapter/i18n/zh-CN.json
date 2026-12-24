@@ -204,6 +204,7 @@
   "plugins.maaend_adapter.panel.basicServerPlaceholder": "请选择登录服务器",
   "plugins.maaend_adapter.panel.servers": "当前安装的服务器选项",
   "plugins.maaend_adapter.panel.cloudWebAccountHint": "托管使用云网页端壳中当前登录的账号。请先在壳内登录要使用的账号，并将此处的账号 ID 留空。",
+  "plugins.maaend_adapter.panel.emulatorNotSelected": "托管已选择模拟器，但此账号未选择，运行时不会自动使用托管的模拟器。如需使用，请在上方选择「继承托管设备」。",
   "plugins.maaend_adapter.panel.refresh": "刷新",
   "plugins.maaend_adapter.panel.basicInfo": "基本信息",
   "plugins.maaend_adapter.panel.configureNative": "打开 MaaEnd 配置",

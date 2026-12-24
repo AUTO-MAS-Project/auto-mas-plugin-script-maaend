@@ -204,6 +204,7 @@
   "plugins.maaend_adapter.panel.basicServerPlaceholder": "ログインサーバーを選択してください",
   "plugins.maaend_adapter.panel.servers": "このインストールで利用できるサーバー",
   "plugins.maaend_adapter.panel.cloudWebAccountHint": "タスクはクラウド Web シェルでログイン中のアカウントで実行されます。使いたいアカウントでシェルにログインし、ここではアカウント ID を空欄にしてください。",
+  "plugins.maaend_adapter.panel.emulatorNotSelected": "スクリプトではエミュレーターが選択されていますが、このアカウントでは未選択のため、自動的には使用されません。使用するには、上の選択欄でスクリプトのデバイスを継承する項目を選んでください。",
   "plugins.maaend_adapter.panel.refresh": "更新",
   "plugins.maaend_adapter.panel.basicInfo": "基本情報",
   "plugins.maaend_adapter.panel.configureNative": "MaaEnd の設定画面を開く",

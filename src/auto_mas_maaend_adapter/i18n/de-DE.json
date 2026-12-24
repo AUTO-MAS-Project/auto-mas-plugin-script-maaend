@@ -204,6 +204,7 @@
   "plugins.maaend_adapter.panel.basicServerPlaceholder": "Einen Anmeldeserver auswählen",
   "plugins.maaend_adapter.panel.servers": "In dieser Installation verfügbare Server",
   "plugins.maaend_adapter.panel.cloudWebAccountHint": "Aufgaben verwenden das Konto, das in der Cloud-Webshell registriert ist. Melden Sie sich dort mit dem Konto an, das Sie verwenden möchten, und lassen Sie die Konto-ID hier leer.",
+  "plugins.maaend_adapter.panel.emulatorNotSelected": "Für das Skript ist ein Emulator ausgewählt, für dieses Konto jedoch nicht. Der Emulator des Skripts wird daher nicht automatisch verwendet. Wählen Sie oben die Option zum Übernehmen des Skriptgeräts, um ihn zu verwenden.",
   "plugins.maaend_adapter.panel.refresh": "Aktualisieren",
   "plugins.maaend_adapter.panel.basicInfo": "Grundlegende Informationen",
   "plugins.maaend_adapter.panel.configureNative": "Öffnen Sie das MaaEnd-Konfigurationsfenster",

@@ -429,6 +429,26 @@ def _place_managed_task(
     return task
 
 
+def _select_instance(settings: dict[str, Any]) -> dict[str, Any]:
+    """取本轮运行的 MaaEnd 实例，准入检查与下发配置共用同一选择规则。"""
+    instances = settings.get("instances")
+    if not isinstance(instances, list) or len(instances) == 0:
+        raise ValueError(
+            "MaaEnd 配置文件中未找到可运行实例，请先完成「MaaEnd 配置」步骤"
+        )
+    for instance in instances:
+        if instance.get("id") == "automas" or instance.get("name") == "AUTO-MAS":
+            return instance
+        if instance.get("id") == settings.get("lastActiveInstanceId"):
+            return instance
+    return instances[0]
+
+
+def _saved_adb_device(instance: dict[str, Any]) -> str | None:
+    """MaaEnd 实例自己保存的原生 ADB 设备名。"""
+    return (instance.get("savedDevice") or {}).get("adbDeviceName")
+
+
 class _EffectiveTask(MaaEndUserConfig.TaskFields, frozen=True):
     sanity_strategy: str
 
@@ -990,8 +1010,25 @@ class AutoProxyTask(AutoProxyWorker):
                 await self._skip_account(daily_once_skip_reason)
                 return None
 
+        if controller in ANDROID and self.device is None:
+            # 未绑定设备时仍可使用 MaaEnd 已保存的原生 ADB 设备，两者都没有才拒绝。
+            try:
+                instance = _select_instance(_utils_io.read_file(config_file))
+            except ValueError as error:
+                return await self._reject_account(str(error))
+            if not _saved_adb_device(instance):
+                return await self._reject_account(self._missing_device_reason())
+
         self.check_result = "Pass"
         return None
+
+    def _missing_device_reason(self) -> str:
+        """账号未选择模拟器时，按托管是否已有可继承的模拟器说明怎么补选。"""
+        from .config.binding import allowed
+
+        if allowed(self.script_config, "@parent"):
+            return "账号未选择模拟器，请在账号编辑页选择「继承托管设备」或指定模拟器"
+        return "未选择模拟器，请先在托管或账号编辑页选择模拟器"
 
     async def _reset_daily_proxy_state(self) -> None:
         """跨日时清零本日代理次数；代理上限与每日一次任务都按东四区日期算。"""
@@ -1682,11 +1719,13 @@ class AutoProxyTask(AutoProxyWorker):
                 break
             # 先写入并判断本阶段任务表，设备信息只在打开模拟器后接入。
             android = self.script_config.Game.ControllerType in ("ADB", "CloudADB")
+            error_title = "运行准备失败"
             try:
                 if self.task_dict is None or not android:
                     await self.set_maaend(None)
                 has_runnable_task = self._has_runnable_task(cloud_adb=cloud_adb)
                 if has_runnable_task and not self._cloud_web:
+                    error_title = "模拟器启动失败" if android else "游戏启动失败"
                     self.game_start_attempted = True
                     self.device_close_pending = self.device is not None
                     if not android:
@@ -1699,7 +1738,7 @@ class AutoProxyTask(AutoProxyWorker):
                         )
             except Exception as e:
                 await self.handle_pre_maaend_error(
-                    "模拟器启动失败" if android else "游戏启动失败",
+                    error_title,
                     e,
                     kill_game=self.game_start_attempted,
                 )
@@ -2284,22 +2323,7 @@ class AutoProxyTask(AutoProxyWorker):
                     local_settings["welcomeShownHash"]
                 )
 
-        instances = maaend_set.get("instances")
-        if not isinstance(instances, list) or len(instances) == 0:
-            raise ValueError(
-                "MaaEnd 配置文件中未找到可运行实例，请先完成「MaaEnd 配置」步骤"
-            )
-
-        maaend_instance = None
-        for instance in instances:
-            if instance.get("id") == "automas" or instance.get("name") == "AUTO-MAS":
-                maaend_instance = instance
-                break
-            if instance.get("id") == maaend_set.get("lastActiveInstanceId"):
-                maaend_instance = instance
-                break
-        if maaend_instance is None:
-            maaend_instance = instances[0]
+        maaend_instance = _select_instance(maaend_set)
         self.maaend_instance_name = (
             maaend_instance.get("name")
             or maaend_instance.get("customName")
@@ -2308,12 +2332,9 @@ class AutoProxyTask(AutoProxyWorker):
         controller_type = str(self.script_config.Game.ControllerType)
         maaend_instance["controllerName"] = controller_type
         if controller_type in ("ADB", "CloudADB") and self.device is None:
-            saved = maaend_instance.get("savedDevice") or {}
-            name = saved.get("adbDeviceName")
+            name = _saved_adb_device(maaend_instance)
             if not name:
-                raise ValueError(
-                    "请选择模拟器或在 MaaEnd 配置中指定可连接的原生 ADB 设备"
-                )
+                raise ValueError(self._missing_device_reason())
             from maa.toolkit import Toolkit
 
             available = await asyncio.to_thread(Toolkit.find_adb_devices)

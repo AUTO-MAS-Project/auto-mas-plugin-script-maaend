@@ -14,6 +14,8 @@ export type ScriptContext = {
 export type UserContext = {
   path: string | null
   controller: string
+  /** 安卓控制器下，托管已选好账号可以继承的模拟器。 */
+  emulatorInheritable: boolean
   base: 'shared' | 'independent' | 'native'
   quickConfig: boolean
   sanityStrategy: 'MAS' | 'Native' | 'Inventory'

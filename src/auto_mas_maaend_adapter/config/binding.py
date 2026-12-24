@@ -28,6 +28,15 @@ def compatible(controller, game):
 
 def validate_device(script, account, device):
     """按已锁定的两级配置核实本轮授权，失效绑定不能退回原生。"""
+    inherited = account.game.game_id == "@parent"
+    binding = script.game if inherited else account.game
+    if (
+        binding.game_id != "-"
+        and binding.device_id == "-"
+        and not (account.game.unavailable_reason or binding.unavailable_reason)
+    ):
+        page = "托管" if inherited else "账号"
+        raise ValueError(f"已选择游戏或模拟器，但未选择具体设备，请在{page}编辑页选择")
     entry = bound_game(script, account, device)
     if entry is None:
         return

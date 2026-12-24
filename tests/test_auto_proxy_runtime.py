@@ -1097,6 +1097,99 @@ async def test_emulator_uses_bound_device_and_keeps_it_running(
     emulator.close.assert_not_awaited()
 
 
+@pytest.mark.parametrize("controller", ["ADB", "CloudADB"])
+@pytest.mark.parametrize(
+    ("script_selected", "account_target", "reason"),
+    [
+        (True, "-", "账号未选择模拟器，请在账号编辑页选择「继承托管设备」"),
+        (False, "-", "未选择模拟器，请先在托管或账号编辑页选择模拟器"),
+        (True, "@parent", "未选择具体设备，请在托管编辑页选择"),
+        (True, "emulator", "未选择具体设备，请在账号编辑页选择"),
+    ],
+)
+async def test_missing_emulator_is_rejected_once_before_launch(
+    controller, script_selected, account_target, reason, installation, runtime
+):
+    runner = await _build_task(
+        installation, [{"Info": {"IfQuickConfig": False}}], controller=controller
+    )
+    script = runner.script_config
+    user = next(iter(script.users.values()))
+    if account_target == "emulator":
+        account_target = str(script.game.game_id)
+    user.game.game_id = account_target
+    await user.commit()
+    script.game.device_id = "-"
+    if not script_selected:
+        script.game.game_id = "-"
+    await script.commit()
+    runner.device = None
+    native_path = _write_queue(installation, runner, ("ProtocolSpace",))
+    native_before = native_path.read_bytes()
+
+    await asyncio.wait_for(runner.run(), timeout=5)
+
+    assert runtime.launches == []
+    assert native_path.read_bytes() == native_before
+    account = runner.script_info.user_list[0]
+    assert account.status == "异常"
+    # 缺少设备不会因重试恢复，只留一条说明补选位置的记录。
+    assert len(account.logs) == 1
+    assert reason in account.result
+
+
+@pytest.mark.parametrize("connected", [True, False])
+async def test_unselected_account_can_use_saved_native_adb_device(
+    connected, installation, runtime, monkeypatch
+):
+    from maa.toolkit import Toolkit
+
+    runner = await _build_task(
+        installation, [{"Info": {"IfQuickConfig": False}}], controller="ADB"
+    )
+    user = next(iter(runner.script_config.users.values()))
+    user.game.game_id = "-"
+    await user.commit()
+    _write_queue(installation, runner, ("ProtocolSpace",))
+    queue_path = (
+        Path("data")
+        / runner.script_info.script_id
+        / "Default/ConfigFile/mxu-MaaEnd.json"
+    )
+    queue = json.loads(queue_path.read_text())
+    queue["instances"][0]["savedDevice"] = {"adbDeviceName": "原生设备"}
+    _write_json(queue_path, queue)
+    devices = [SimpleNamespace(name="原生设备")] if connected else []
+    monkeypatch.setattr(Toolkit, "find_adb_devices", lambda: devices)
+
+    await asyncio.wait_for(runner.run(), timeout=5)
+
+    account = runner.script_info.user_list[0]
+    if connected:
+        assert runtime.attached_devices == [{"adbDeviceName": "原生设备"}]
+        assert account.status == "完成"
+    else:
+        assert runtime.launches == []
+        assert {log.status for log in account.logs.values()} == {"运行准备失败"}
+
+
+async def test_emulator_open_failure_keeps_its_own_title(
+    installation, runtime, monkeypatch
+):
+    runner = await _build_task(
+        installation, [{"Info": {"IfQuickConfig": False}}], controller="ADB"
+    )
+    _write_queue(installation, runner, ("ProtocolSpace",))
+    emulator = _bound_emulator(runner, monkeypatch)
+    emulator.open.side_effect = RuntimeError("无法打开")
+
+    await asyncio.wait_for(runner.run(), timeout=5)
+
+    assert runtime.launches == []
+    logs = runner.script_info.user_list[0].logs
+    assert {log.status for log in logs.values()} == {"模拟器启动失败"}
+
+
 @pytest.mark.parametrize("mismatch", ["game", "device"])
 async def test_reject_mismatched_device_before_launch(installation, runtime, mismatch):
     from uuid import uuid4

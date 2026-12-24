@@ -204,6 +204,7 @@
   "plugins.maaend_adapter.panel.basicServerPlaceholder": "請選擇登入伺服器",
   "plugins.maaend_adapter.panel.servers": "目前安裝的伺服器選項",
   "plugins.maaend_adapter.panel.cloudWebAccountHint": "託管使用雲網頁端殼中目前登入的帳號。請先在殼內登入要使用的帳號，並將此處的帳號 ID 留空。",
+  "plugins.maaend_adapter.panel.emulatorNotSelected": "託管已選擇模擬器，但此帳號未選擇，執行時不會自動使用託管的模擬器。如需使用，請在上方選擇「繼承託管裝置」。",
   "plugins.maaend_adapter.panel.refresh": "重新整理",
   "plugins.maaend_adapter.panel.basicInfo": "基本資訊",
   "plugins.maaend_adapter.panel.configureNative": "開啟 MaaEnd 配置",

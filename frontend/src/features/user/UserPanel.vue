@@ -92,6 +92,10 @@ const stopRewardGuard = panel.registerBeforeLeave?.(
 )
 onScopeDispose(() => stopRewardGuard?.())
 const cloudWeb = computed(() => context.value?.controller === 'CloudWeb')
+// 账号未选择时不会自动使用托管的模拟器；直接读草稿，改选后提醒立即消失。
+const emulatorNotSelected = computed(() =>
+  context.value?.emulatorInheritable === true && (config.value.game?.game_id ?? '-') === '-'
+)
 const supported = computed(
   () =>
     !!resources.value &&
@@ -309,6 +313,7 @@ function saveProtocol(field: string, next: ConfigValue) {
     <BasicInfoBlock :panel="panel" :extra-fields="extraFields" />
 
     <GameBindingBlock v-if="!cloudWeb" :panel="panel" />
+    <a-alert v-if="emulatorNotSelected" type="warning" show-icon :message="t('emulatorNotSelected')" />
 
     <div class="maaend-config-source">
       <ConfigSourceBlock

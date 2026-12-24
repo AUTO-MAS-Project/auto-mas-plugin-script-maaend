@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from .api import MaaEndOptionsOut
 from .config import MaaEndConfig, MaaEndPlanConfig, MaaEndUserConfig
+from .config.binding import ANDROID, allowed
 from .resource_loader import get_loaded_maaend_options
 
 PLUGIN_ID = "maaend_adapter"
@@ -77,6 +78,8 @@ async def user_context(script_id: UUID, user: UserPanel):
     return {
         "path": script.Info.Path,
         "controller": script.Game.ControllerType,
+        "emulatorInheritable": script.Game.ControllerType in ANDROID
+        and allowed(script, "@parent"),
         "base": user.info.mode,
         "quickConfig": user.info.if_quick_config,
         "sanityStrategy": user.info.sanity_strategy,

@@ -124,6 +124,7 @@ async def test_built_panels_served_for_native_mount(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
+    from auto_mas_maaend_adapter import panel_api
     from auto_mas_maaend_adapter.config import MaaEndConfig, MaaEndPlanConfig
     from auto_mas_maaend_adapter.plugin import Plugin as Adapter
 
@@ -217,6 +218,22 @@ async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
         headers["X-Plugin-Ui-Page"] = "user"
         context = (await client.get(user_url, headers=headers)).json()
         assert context["quickConfig"] is True
+        # 托管没有选择模拟器时，账号无从继承，不提醒。
+        assert context["emulatorInheritable"] is False
+        script.Game.ControllerType = "ADB"
+        await script.commit()
+        context = (await client.get(user_url, headers=headers)).json()
+        assert context["emulatorInheritable"] is False
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                panel_api, "allowed", lambda _script, value: value == "@parent"
+            )
+            context = (await client.get(user_url, headers=headers)).json()
+            assert context["emulatorInheritable"] is True
+            script.Game.ControllerType = "Win32-Front"
+            await script.commit()
+            context = (await client.get(user_url, headers=headers)).json()
+            assert context["emulatorInheritable"] is False
         # 账号还未关联计划，草稿中选中它也应能立即预览当天任务。
         assert user.info.sanity_mode == "Fixed"
         assert user.info.auto_essence_mode == "Fixed"
