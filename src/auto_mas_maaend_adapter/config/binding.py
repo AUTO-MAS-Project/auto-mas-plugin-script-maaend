@@ -41,12 +41,17 @@ def validate_device(script, account, device):
 def allowed(script, value, *, account=False):
     if value == "-":
         return True
-    if account and str(value) == str(script.game.game_id):
-        return False
     uid = script.game.game_id if value == "@parent" else value
     if uid == "-":
         return False
     game = config_manager.get_collection("games").get(uid)
+    # 客户端只有一个实例，账号重复选择托管的游戏没有意义；模拟器可另选实例。
+    if (
+        account
+        and str(value) == str(script.game.game_id)
+        and (game is None or game.info.type != "emulator")
+    ):
+        return False
     return compatible(script.game_settings.controller_type, game)
 
 

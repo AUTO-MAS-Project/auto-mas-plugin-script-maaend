@@ -766,6 +766,50 @@ async def test_missing_account_never_runs_native_launcher(
     runner.device.control.close.assert_not_awaited()
 
 
+async def test_account_selecting_the_script_instance_reuses_its_device(
+    installation, runtime, monkeypatch
+):
+    runner = await _build_task(
+        installation, [{"Info": {"IfQuickConfig": False}}], controller="ADB"
+    )
+    _write_queue(installation, runner, ("ProtocolSpace",))
+    emulator = _bound_emulator(runner, monkeypatch)
+    user = next(runner.script_config.users.values())
+    user.game.game_id = str(runner.script_config.game.game_id)
+    user.game.device_id = str(runner.device.device_uid)
+    await user.commit()
+    acquire = AsyncMock()
+    monkeypatch.setattr("auto_mas_core.UserExpander._prepare_dispatch_device", acquire)
+
+    await asyncio.wait_for(runner.run(), timeout=5)
+
+    acquire.assert_not_awaited()
+    emulator.open.assert_awaited_once()
+    assert runner.script_info.user_list[0].status == "完成"
+
+
+async def test_config_error_before_launch_is_not_reported_as_emulator_failure(
+    installation, runtime, monkeypatch
+):
+    runner = await _build_task(
+        installation, [{"Info": {"IfQuickConfig": False}}], controller="ADB"
+    )
+    _write_queue(installation, runner, ("ProtocolSpace",))
+    emulator = _bound_emulator(runner, monkeypatch)
+    monkeypatch.setattr(
+        auto_proxy.AutoProxyTask,
+        "set_maaend",
+        AsyncMock(side_effect=ValueError("配置损坏")),
+    )
+
+    await asyncio.wait_for(runner.run(), timeout=5)
+
+    emulator.open.assert_not_awaited()
+    result = runner.script_info.user_list[0].result
+    assert "运行准备失败" in result
+    assert "模拟器启动失败" not in result
+
+
 async def test_parent_does_not_close_device_again(installation, runtime):
     runner = await _build_task(
         installation, [{"Info": {"IfQuickConfig": False}}], close=True

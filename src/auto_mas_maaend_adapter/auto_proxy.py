@@ -1562,6 +1562,7 @@ class AutoProxyTask(AutoProxyWorker):
                 "ADB",
                 "CloudADB",
             )
+            error_title = "运行准备失败"
             try:
                 # 只在下一账号真正开始时交接。失败重试总是重新拉起实例和游戏。
                 self._android_handover = None
@@ -1580,6 +1581,7 @@ class AutoProxyTask(AutoProxyWorker):
                     await self.set_maaend(None)
                 has_runnable_task = self._has_runnable_task()
                 if has_runnable_task and not self._cloud_web:
+                    error_title = "模拟器启动失败" if android else "游戏启动失败"
                     self.game_start_attempted = True
                     self.device_close_pending = self.device is not None
                     if not android:
@@ -1592,7 +1594,7 @@ class AutoProxyTask(AutoProxyWorker):
                         )
             except Exception as e:
                 await self.handle_pre_maaend_error(
-                    "模拟器启动失败" if android else "游戏启动失败",
+                    error_title,
                     e,
                     kill_game=self.game_start_attempted,
                 )

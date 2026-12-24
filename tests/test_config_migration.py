@@ -369,7 +369,8 @@ async def test_bound_game_options_and_save_follow_controller(
     assert script.game.game_id == "-"
     assert options(user) == {str(emulator)}
     await select(script, emulator)
-    assert options(user) == {"@parent"}
+    # 模拟器可另选实例，因此账号仍能选托管的同一模拟器。
+    assert options(user) == {"@parent", str(emulator)}
     assert script.game.expect is None
     await script.update(
         script.validate_update({"Run": {"account_transition_method": "ExitEmulator"}})
@@ -442,3 +443,27 @@ async def test_game_settings_merge_without_replacing_binding_or_new_values():
     assert current == MaaEndConfig.normalize_payload(current)
     assert current["game_settings"]["wait_time"] == 120
     assert current["game_settings"]["set_resolution"] is False
+
+
+@pytest.mark.parametrize(
+    ("device", "reason", "inherited"),
+    [
+        ("A", "", True),
+        ("-", "", True),
+        ("B", "", False),
+        ("A", "原设备不可用", False),
+    ],
+)
+def test_migration_inherits_only_the_same_instance(device, reason, inherited):
+    binding = {"game_id": "game", "device_id": device, "unavailable_reason": reason}
+    normalized = MaaEndConfig.normalize_payload(
+        {
+            "game": {"game_id": "game", "device_id": "A"},
+            "users": {"data": {"user": {"game": dict(binding)}}},
+        }
+    )
+    migrated = normalized["users"]["data"]["user"]["game"]
+    if inherited:
+        assert (migrated["game_id"], migrated["device_id"]) == ("@parent", "-")
+    else:
+        assert migrated == binding
