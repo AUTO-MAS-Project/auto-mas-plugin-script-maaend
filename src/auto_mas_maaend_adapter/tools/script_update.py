@@ -32,6 +32,7 @@ from auto_mas_core.host.utils import process as _host_process
 from packaging.version import Version
 
 from ..config import MaaEndConfig
+from .install_checks import check_cancel, reject_link
 from .package_download import (
     download_incremental,
     remember_package,
@@ -110,15 +111,30 @@ async def request_release(channel: str) -> dict:
             releases.append((version, item))
     if not releases:
         raise ValueError("MaaEnd 没有可识别的官方发行版")
-    # beta 通道同号时显式选择 beta：3.1.0 正式版也允许切到 3.1.0-beta.N。
-    return max(
+    version, release = max(
         releases,
         key=lambda item: (
             item[0].release,
             channel == "beta" and item[0].is_prerelease,
             item[0],
         ),
-    )[1]
+    )
+    # 保留正式版之后发布的同号 beta。正式版晚于候选 RC 时，该 RC 已转正。
+    beta_published = release.get("published_at")
+    if channel == "beta" and version.is_prerelease and isinstance(beta_published, str):
+        _, release = max(
+            (
+                (candidate, item)
+                for candidate, item in releases
+                if not candidate.is_prerelease
+                and candidate.release == version.release
+                and isinstance(item.get("published_at"), str)
+                and item["published_at"] > beta_published
+            ),
+            key=lambda item: item[0],
+            default=(version, release),
+        )
+    return release
 
 
 async def request_release_for_version(version: Version, installed_tag: str) -> dict:
@@ -359,6 +375,8 @@ async def prepare_update(
                 proxy=proxy,
                 downloader=downloader,
                 source=source,
+                # Reuse only the official artifact matching this exact release.
+                content_hash=digest if source == "GitHub" else None,
                 progress=progress,
             )
     except asyncio.CancelledError:
@@ -555,21 +573,21 @@ def discard_obsolete_mxu_packages(
     调用方必须持安装锁，且只能在安装校验后、MXU 启动前调用。
     """
     assert_idle(root)
-    script_install._check_cancel(cancelled)
+    check_cancel(cancelled)
     installed_version, _ = read_install(root)
     cache = root / "cache"
     if not cache.exists() and not cache.is_symlink():
         return ()
     # is_symlink 不覆盖 Windows junction；拒绝所有重解析点。
-    script_install._reject_link(root)
-    script_install._reject_link(cache)
+    reject_link(root)
+    reject_link(cache)
     if not cache.is_dir():
         return ()
 
     removed: list[str] = []
     for archive_path in cache.iterdir():
-        script_install._check_cancel(cancelled)
-        script_install._reject_link(archive_path)
+        check_cancel(cancelled)
+        reject_link(archive_path)
         if not archive_path.resolve().is_relative_to(root.resolve()):
             raise script_install.InstallUnsafeError(
                 "MXU 缓存文件指向安装目录之外，不能自动清理"
@@ -598,7 +616,7 @@ def discard_obsolete_mxu_packages(
         if package_version > installed_version:
             continue
 
-        script_install._check_cancel(cancelled)
+        check_cancel(cancelled)
         try:
             archive_path.unlink()
         except OSError as error:

@@ -10,10 +10,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from app.core import History, MaaFWManager
+from app.config import ConfigCollection, config_manager
+from app.core import History
+from app.models.config.game import TRIGGER_TICKET, GameDeviceEntry, GameEntry
 from app.models.emulator import DeviceInfo, DeviceStatus
 from app.models.game_maintenance import MaintenanceWindow
 from app.models.task import TaskItem, TaskMode, TaskScriptItem, TaskUserItem
+from app.plugin.base.emulator import EmulatorControl
+from app.plugin.base.game import DeviceHandle, GameControl
 from app.services import script_install
 from app.task.history_core import TaskHistorySession
 from app.utils import MAAEND_TASKS, UTC4
@@ -21,14 +25,39 @@ from app.utils.common.io import (
     commit_native_config_snapshot,
     mark_native_config_injected,
 )
+from pydantic import Field
 
 from auto_mas_maaend_adapter import auto_proxy, expander
-from auto_mas_maaend_adapter.config import MaaEndConfig, MaaEndUserConfig
+from auto_mas_maaend_adapter.config import (
+    MaaEndConfig,
+    MaaEndPlanConfig,
+    MaaEndUserConfig,
+)
 from auto_mas_maaend_adapter.resource_loader import MaaEndResourceLoader
 from auto_mas_maaend_adapter.tools.cloud_web_log import CloudWebLoginLog
 
 TASK_NAMES = ("SeizeDeliveryJobs", "AutoEssence", "ProtocolSpace", "CloseGamePC")
 _WAIT_MAAEND_STAGE = auto_proxy.AutoProxyTask._wait_maaend_stage
+
+
+@pytest.fixture(autouse=True)
+def registered_devices(monkeypatch):
+    from auto_mas_maaend_adapter.config.binding import GameManager
+
+    monkeypatch.setattr(
+        GameManager,
+        "game_type_key",
+        lambda game: "hypergryph_launcher" if game.info.type == "client" else "general",
+    )
+
+
+class BoundaryGame(GameEntry):
+    class Info(GameEntry.Info):
+        channel: str = "CN"
+        path: Path | None = None
+        launch_path: Path | None = None
+
+    info: Info = Field(default_factory=Info)
 
 
 def _write_json(path, data):
@@ -50,7 +79,7 @@ def installation(tmp_path_factory):
             "languages": {"zh_cn": "zh.json"},
             "controller": [
                 {"name": "Win32-Front", "type": "Win32", "win32": {}},
-                {"name": "Adb", "type": "Adb", "adb": {}},
+                {"name": "ADB", "type": "Adb", "adb": {}},
                 {"name": "CloudADB", "type": "Adb", "adb": {}},
             ],
             "resource": [{"name": "Default", "path": ["resource"]}],
@@ -101,12 +130,28 @@ def installation(tmp_path_factory):
 async def _build_task(
     root, accounts, *, controller="Win32-Front", close=False, takeover=False
 ):
+    games = ConfigCollection.build([BoundaryGame])
+    config_manager._collections["games"] = games
+    await games.activate()
+    game_uid = games.add(
+        BoundaryGame,
+        payload={
+            "info": {
+                "type": "client" if controller.startswith("Win32") else "emulator",
+                "path": str(root / "Endfield.exe"),
+            }
+        },
+    )
+    await games.commit()
+    game = games[game_uid]
+    device_uid = game.devices.add(GameDeviceEntry)
+    await game.devices.commit()
     config = MaaEndConfig.build(
         payload={
             "Info": {"Name": "测试托管", "Path": str(root)},
+            "game": {"game_id": str(game_uid), "device_id": str(device_uid)},
             "Game": {
                 "ControllerType": controller,
-                "LaunchMode": "MaaEnd",
                 "CloseOnFinish": close,
                 "SetResolution": False,
             },
@@ -124,19 +169,29 @@ async def _build_task(
     await task.scripts.commit()
     script = task.scripts[script_id]
     for i, payload in enumerate(accounts):
-        uid = config.users.add(MaaEndUserConfig, payload=payload)
+        uid = config.users.add(
+            MaaEndUserConfig, payload={**payload, "game": {"game_id": "@parent"}}
+        )
         script.users.add(
             TaskUserItem,
             payload={"info": {"user_id": str(uid), "name": f"账号 {i + 1}"}},
         )
     await config.users.commit()
     await script.users.commit()
-    runner = expander.MaaEndExpander(script, config)
+    control = Mock(spec=GameControl)
+    control.config = game
+    handle = (
+        None
+        if controller == "CloudWeb"
+        else DeviceHandle(control=control, ticket=TRIGGER_TICKET, device_uid=device_uid)
+    )
+    runner = expander.MaaEndExpander(script, config, device=handle)
+    runner._test_game = game
     runner.history = TaskHistorySession(task)
     return runner
 
 
-def _write_queue(root, runner, enabled=TASK_NAMES, *, use_native=False):
+def _write_queue(root, runner, enabled=TASK_NAMES[:-1], *, use_native=False):
     native_path = root / "config/mxu-MaaEnd.json"
     installed_config = {
         "instances": [{"id": "automas", "tasks": []}],
@@ -187,17 +242,11 @@ def runtime(monkeypatch, installation):
     launch_configs = []
     launch_pretasks = []
     process_managers = []
-    start_game, close_game = AsyncMock(), AsyncMock()
-    monkeypatch.setattr(
-        expander, "client_executable_path", lambda _: installation / "Endfield.exe"
-    )
-    monkeypatch.setattr(expander, "client_launcher_path", lambda _: None)
+    start_game = AsyncMock()
+    monkeypatch.setattr(auto_proxy, "_confirm_pc_window", lambda root, target: None)
     monkeypatch.setattr(auto_proxy.AutoProxyTask, "_start_game", start_game)
     monkeypatch.setattr(
         auto_proxy.AutoProxyTask, "_capture_failure_shot", AsyncMock(return_value=None)
-    )
-    monkeypatch.setattr(
-        auto_proxy, "ClientProcess", lambda: SimpleNamespace(kill=close_game)
     )
     monkeypatch.setattr(
         auto_proxy.process, "kill_process", AsyncMock(return_value=True)
@@ -219,7 +268,9 @@ def runtime(monkeypatch, installation):
     monkeypatch.setattr(auto_proxy.asyncio, "sleep", fast_sleep)
 
     async def launch(*args, **kwargs):
-        settings = json.loads((installation / "config/mxu-MaaEnd.json").read_text())
+        settings = json.loads(
+            (installation / "config/mxu-MaaEnd.json").read_text(encoding="utf-8")
+        )
         launch_configs.append(settings)
         instance = settings["instances"][0]
         launches.append([task for task in instance["tasks"] if task["enabled"]])
@@ -266,7 +317,6 @@ def runtime(monkeypatch, installation):
         launch_pretasks=launch_pretasks,
         process_managers=process_managers,
         start_game=start_game,
-        close_game=close_game,
     )
 
 
@@ -331,7 +381,6 @@ async def test_cloud_web_uses_a_bound_window_and_keeps_or_closes_its_shell(
     runner = await _build_task(
         root, [{"Info": {"IfQuickConfig": False}}], controller="CloudWeb", close=close
     )
-    runner.script_config.Game.IfAutoUpdate = True
     await runner.script_config.commit()
     native_path = _write_queue(
         root, runner, ("AutoEssence", "ProtocolSpace", "CloseGamePC")
@@ -352,15 +401,13 @@ async def test_cloud_web_uses_a_bound_window_and_keeps_or_closes_its_shell(
     native_before = native_path.read_bytes()
     queue_before = queue_path.read_bytes()
     emulator = _bound_emulator(runner, monkeypatch)
-    old_game_session = runner.game_session
     read_client = Mock(side_effect=AssertionError("CloudWeb 不读取本地客户端路径"))
-    monkeypatch.setattr(expander, "client_executable_path", read_client)
+    monkeypatch.setattr(auto_proxy, "_pc_client", read_client)
 
     await asyncio.wait_for(runner.run(), timeout=5)
 
     runtime.start_game.assert_not_awaited()
-    runtime.close_game.assert_not_awaited()
-    old_game_session.select.assert_not_awaited()
+    emulator.close.assert_not_awaited()
     emulator.open.assert_not_awaited()
     reader = MaaEndResourceLoader.get_loaded(root)
     assert reader.get_options()["cloudWebTasks"] == ["AutoEssence"]
@@ -389,6 +436,126 @@ async def test_cloud_web_uses_a_bound_window_and_keeps_or_closes_its_shell(
                 "title": title,
                 "original_title": "MaaEnd CloudShell",
             },
+        )
+
+
+@pytest.mark.parametrize(
+    ("eligibility", "expected", "maintenance"),
+    [
+        ([(True, 1), (True, 1)], (), False),
+        ([(True, 1)], ("账号 1",), False),
+        ([(False, 3), (True, 0), (True, 1)], ("账号 3",), False),
+        ([(True, 1), (True, 1)], (), True),
+    ],
+)
+async def test_cloud_web_desktop_worker_admission_from_account_leases(
+    cloud_web_installation,
+    runtime,
+    cloud_window,
+    monkeypatch,
+    eligibility,
+    expected,
+    maintenance,
+):
+    from app.execution_session import mirror
+    from app.execution_session.remote_runner import (
+        RemoteL3Runner,
+        project_worker_script,
+    )
+    from app.execution_session.rpc_bridge import Accounts
+
+    root = cloud_web_installation
+    main = await _build_task(
+        root,
+        [
+            {"Info": {"Status": enabled, "RemainedDay": days, "IfQuickConfig": False}}
+            for enabled, days in eligibility
+        ],
+        controller="CloudWeb",
+    )
+    native_path = _write_queue(root, main, ("AutoEssence",))
+    original = native_path.read_bytes()
+    # One configured but not selected account must not participate.
+    unselected = main.script_config.users.add(MaaEndUserConfig)
+    await main.script_config.users.commit()
+
+    settings = project_worker_script(main.script_config)
+    child_config = MaaEndConfig.build(uid=main.script_config.uid, payload=settings)
+    await child_config.activate()
+    child_task, child_script = await mirror.restore(mirror.snapshot(main.script_info))
+    assert not child_config.users
+    child = expander.MaaEndExpander(child_script, child_config)
+    child.history = TaskHistorySession(child_task)
+    monkeypatch.setattr(expander.Notify, "user_statistic_targets", lambda _: ())
+    monkeypatch.setattr(expander.Publisher, "send", AsyncMock())
+    if maintenance:
+        now = datetime.now().astimezone()
+        expander.GameMaintenance.get_active.return_value = MaintenanceWindow(
+            now - timedelta(minutes=1), now + timedelta(minutes=10)
+        )
+
+    host = RemoteL3Runner(main.script_info, main.script_config)
+    first_user = child_script.user_list[0]
+    busy = str(first_user.uid)
+    first_attempt = True
+    requested = []
+    late_enable = not eligibility[0][0]
+
+    async def call(method, **data):
+        nonlocal first_attempt
+        if method == "try_user":
+            requested.append(data["uid"])
+            if data["uid"] == busy and first_attempt:
+                first_attempt = False
+                return "busy"
+        assert method not in {"try_group", "acquire_user_game"}
+        result = await host.dispatch(method, data)
+        assert len(host._held) <= 1
+        if late_enable and method == "release_user" and data["uid"] == busy:
+            # Simulate a user enabling a row again after its preflight lease.
+            entry = main.script_config.users[first_user.info.user_id]
+            entry.Info.Status = True
+            await entry.commit()
+        return result
+
+    account = Accounts(
+        SimpleNamespace(call=call, statistics=set()),
+        MaaEndUserConfig,
+        None,
+        script_entry=child_config,
+    )
+    child.account_scope = account.open
+    child.account_game_scope = account.game
+
+    await asyncio.wait_for(child.run(), timeout=5)
+
+    assert requested.count(busy) >= 2
+    assert set(requested) == {str(user.uid) for user in child_script.user_list}
+    assert not main.script_config.users[unselected].is_locked
+    if late_enable:
+        assert main.script_config.users[first_user.info.user_id].Info.Status
+        assert requested.count(busy) == 2  # busy, then preflight; never dispatch it
+    assert not host._held and not host.games.tickets and not child_config.users
+    assert native_path.read_bytes() == original
+    assert (
+        tuple(user.name for user in child_script.user_list if user.status == "完成")
+        == expected
+    )
+    assert len(runtime.launches) == cloud_window.bind.call_count == len(expected)
+    if len(eligibility) == 2 and not maintenance:
+        assert "只选择一个账号" in str(child.error)
+        assert child_script._plugin_has_admitted_user is False
+    elif maintenance:
+        assert child.error is None and child_script.status == "跳过"
+        assert all(user.status == "跳过" for user in child_script.user_list)
+    else:
+        assert child.error is None
+        assert all(
+            user.status == "跳过"
+            for user, (enabled, days) in zip(
+                child_script.user_list, eligibility, strict=True
+            )
+            if not enabled or not days
         )
 
 
@@ -532,7 +699,7 @@ async def test_cloud_web_tracks_a_new_shell_and_keeps_it_for_login(
     assert program == root / "agent/go-service"
     assert args == ("--pretask", "LaunchCloudWeb")
     assert kwargs["cwd"] == root
-    assert kwargs["desktop_root_only"] and not kwargs["owned"]
+    assert not kwargs["owned"]
     cloud_window.close.assert_not_called()
     cloud_window.restore.assert_called_once()
 
@@ -657,6 +824,99 @@ async def test_stage_queue_keeps_each_task_independent(
 
 
 @pytest.mark.parametrize(
+    ("location", "default_location", "saved_ticket"),
+    [
+        ("WLSwordVaultDale", "VFTheHub", None),
+        ("WLSwordVaultDale", "VFTheHub", True),
+        ("WLSwordVaultDale", "VFTheHub", False),
+        ("", "VFTheHub", None),
+        ("", "WLSwordVaultDale", None),
+        ("", "WLSwordVaultDale", True),
+        ("", None, None),
+    ],
+)
+async def test_fixed_location_keeps_native_ticket_choice(
+    installation, runtime, location, default_location, saved_ticket
+):
+    tickets = {
+        name: f"AutoEssenceUseEngraveTicket_{name}"
+        for name in ("VFTheHub", "WLSwordVaultDale")
+    }
+    ticket = tickets.get(location or default_location)
+    runner = await _build_task(
+        installation,
+        [
+            {
+                "Info": {"AutoEssenceMode": "Fixed"},
+                "Task": {
+                    **{f"If{name}": False for name in MAAEND_TASKS},
+                    "IfSanity": True,
+                    "IfAutoEssence": True,
+                    "IfAutoCollect": False,
+                    "AutoEssenceMenu": "Location",
+                    "AutoEssenceSpecifiedLocation": location,
+                },
+            }
+        ],
+    )
+    # 3.5 的指定地点使用自己的券开关，未指定时默认开。
+    path = installation / "interface.json"
+    interface = json.loads(path.read_text())
+    interface["import"].append("AutoEssence.json")
+    _write_json(path, interface)
+    select_location = {
+        "type": "select",
+        "cases": [{"name": name, "option": [key]} for name, key in tickets.items()],
+    }
+    if default_location is not None:
+        select_location["default_case"] = default_location
+    _write_json(
+        installation / "AutoEssence.json",
+        {
+            "option": {
+                "AutoEssenceMenu": {"type": "select"},
+                "AutoEssenceSelectLocation": select_location,
+                **{
+                    key: {"type": "switch", "default_case": "Yes"}
+                    for key in tickets.values()
+                },
+            }
+        },
+    )
+    _write_queue(installation, runner, ("AutoEssence",))
+    saved = (
+        Path("data")
+        / runner.script_info.script_id
+        / "Default/ConfigFile/mxu-MaaEnd.json"
+    )
+    queue = json.loads(saved.read_text())
+    source = next(
+        t for t in queue["instances"][0]["tasks"] if t["taskName"] == "AutoEssence"
+    )
+    source["optionValues"] = {
+        "AutoEssenceMenu": {"type": "select", "caseName": "Random"},
+        "AutoEssenceObtainMode": {"type": "select", "caseName": "ObtainScaling2"},
+        "AutoEssenceDoOverride": {"type": "switch", "value": False},
+    }
+    if saved_ticket is not None:
+        source["optionValues"][ticket] = {"type": "switch", "value": saved_ticket}
+    _write_json(saved, queue)
+    await asyncio.wait_for(runner.run(), timeout=5)
+    [active] = [
+        t for run in runtime.launches for t in run if t["taskName"] == "AutoEssence"
+    ]
+    options = active["optionValues"]
+    if location:
+        assert options["AutoEssenceSelectLocation"]["caseName"] == location
+    else:
+        assert "AutoEssenceSelectLocation" not in options
+    assert {key: options[key] for key in tickets.values() if key in options} == (
+        {ticket: {"type": "switch", "value": saved_ticket is True}} if ticket else {}
+    )
+    assert json.loads(saved.read_text()) == queue
+
+
+@pytest.mark.parametrize(
     "scenario",
     [
         "single_retry",
@@ -733,27 +993,58 @@ async def test_duplicate_task_terminals_keep_retry_ids(
 
 
 def _bound_emulator(runner, monkeypatch):
+    from auto_mas_core.host import core
+
     device = DeviceInfo("测试设备", DeviceStatus.ONLINE, "127.0.0.1:5555")
     emulator = SimpleNamespace(open=AsyncMock(return_value=device), close=AsyncMock())
-    runner.game_session = SimpleNamespace(
-        control=object(),
-        emulator=emulator,
-        select=AsyncMock(),
-        release_account=AsyncMock(),
-        cleanup_failed=False,
+    if runner._cloud_web:
+        return emulator
+    control = Mock(spec=EmulatorControl)
+    control.config = runner._test_game
+    control.open = emulator.open
+    control.close = emulator.close
+    control.device_info = AsyncMock(return_value=device)
+    control.resolve_device = Mock(return_value=SimpleNamespace(emulator_type="general"))
+    runner.device = DeviceHandle(
+        control=control,
+        ticket=TRIGGER_TICKET,
+        device_uid=next(iter(runner._test_game.devices.keys())),
     )
-    monkeypatch.setattr(expander, "game_target_id", lambda _: "emulator")
-    monkeypatch.setattr(expander, "game_device_id", lambda _: "device")
-    monkeypatch.setattr(auto_proxy, "game_device_id", lambda _: "device")
     monkeypatch.setattr(
-        MaaFWManager,
-        "convert_adb",
-        AsyncMock(return_value=SimpleNamespace(name=device.title)),
+        core,
+        "MaaFWManager",
+        SimpleNamespace(
+            convert_adb=AsyncMock(return_value=SimpleNamespace(name=device.title))
+        ),
     )
     return emulator
 
 
-@pytest.mark.parametrize("controller", ["Win32-Front", "Adb"])
+async def test_bound_launcher_skips_native_close_game_task(installation, runtime):
+    runner = await _build_task(installation, [{"Info": {"IfQuickConfig": False}}])
+    native_path = _write_queue(
+        installation, runner, ("ProtocolSpace", "CloseGamePC"), use_native=False
+    )
+    queue_path = (
+        Path("data")
+        / runner.script_info.script_id
+        / "Default/ConfigFile/mxu-MaaEnd.json"
+    )
+    native_before = native_path.read_bytes()
+    queue_before = queue_path.read_bytes()
+
+    await asyncio.wait_for(runner.run(), timeout=5)
+
+    assert [[task["taskName"] for task in queue] for queue in runtime.launches] == [
+        ["ProtocolSpace"]
+    ]
+    assert runner.script_info.user_list[0].status == "完成"
+    # 只停用本轮运行副本，保存的配置保持原样。
+    assert native_path.read_bytes() == native_before
+    assert queue_path.read_bytes() == queue_before
+
+
+@pytest.mark.parametrize("controller", ["Win32-Front", "ADB"])
 async def test_empty_queue_leaves_game_and_emulator_untouched(
     controller, installation, runtime, monkeypatch
 ):
@@ -761,12 +1052,12 @@ async def test_empty_queue_leaves_game_and_emulator_untouched(
         installation, [{"Info": {"IfQuickConfig": False}}], controller=controller
     )
     _write_queue(installation, runner, ())
-    emulator = _bound_emulator(runner, monkeypatch) if controller == "Adb" else None
+    emulator = _bound_emulator(runner, monkeypatch) if controller == "ADB" else None
 
     await asyncio.wait_for(runner.run(), timeout=5)
 
     runtime.start_game.assert_not_awaited()
-    runtime.close_game.assert_not_awaited()
+    runner.device.control.close.assert_not_awaited()
     if emulator is not None:
         emulator.open.assert_not_awaited()
         emulator.close.assert_not_awaited()
@@ -780,7 +1071,7 @@ async def test_empty_queue_leaves_game_and_emulator_untouched(
 @pytest.mark.parametrize(
     ("controller", "package", "tasks"),
     [
-        ("Adb", "com.hypergryph.endfield", ["ProtocolSpace"]),
+        ("ADB", None, ["AndroidOpenGame", "ProtocolSpace"]),
         ("CloudADB", "", ["AndroidOpenGame", "ProtocolSpace"]),
     ],
 )
@@ -795,13 +1086,67 @@ async def test_emulator_uses_bound_device_and_keeps_it_running(
 
     await asyncio.wait_for(runner.run(), timeout=5)
 
-    emulator.open.assert_awaited_once_with("device", package)
+    emulator.open.assert_awaited_once_with(
+        runner.device.device_uid, ticket=runner.device.ticket
+    )
     assert runtime.attached_devices == [{"adbDeviceName": "测试设备"}]
     assert [[task["taskName"] for task in queue] for queue in runtime.launches] == [
         tasks
     ]
     assert runner.script_info.user_list[0].status == "完成"
     emulator.close.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mismatch", ["game", "device"])
+async def test_reject_mismatched_device_before_launch(installation, runtime, mismatch):
+    from uuid import uuid4
+
+    runner = await _build_task(installation, [{"Info": {"IfQuickConfig": False}}])
+    _write_queue(installation, runner, ("ProtocolSpace",))
+    handle = runner.device
+    if mismatch == "game":
+        handle.control.config = SimpleNamespace(
+            uid=uuid4(), info=handle.control.config.info
+        )
+    else:
+        runner.device = DeviceHandle(
+            control=handle.control, ticket=handle.ticket, device_uid=uuid4()
+        )
+    await asyncio.wait_for(runner.run(), timeout=5)
+    runtime.start_game.assert_not_awaited()
+    runner.device.control.close.assert_not_awaited()
+    assert "绑定不一致" in runner.script_info.user_list[0].result
+
+
+@pytest.mark.parametrize("reason", ["", "原设备不可用"])
+async def test_native_pc_checks_installed_pretask(installation, runtime, reason):
+    runner = await _build_task(installation, [{"Info": {"IfQuickConfig": False}}])
+    _write_queue(installation, runner, ("ProtocolSpace",))
+    user = next(runner.script_config.users.values())
+    user.game.game_id = "-"
+    user.game.unavailable_reason = reason
+    await user.commit()
+    await asyncio.wait_for(runner.run(), timeout=5)
+    item = runner.script_info.user_list[0]
+    if reason:
+        runtime.start_game.assert_not_awaited()
+        assert reason in item.result
+    else:
+        runtime.start_game.assert_awaited_once()
+        assert item.status == "完成"
+    runner.device.control.close.assert_not_awaited()
+
+
+async def test_parent_does_not_close_device_again(installation, runtime):
+    runner = await _build_task(
+        installation, [{"Info": {"IfQuickConfig": False}}], close=True
+    )
+    _write_queue(installation, runner, ("ProtocolSpace",))
+    await asyncio.wait_for(runner.run(), timeout=5)
+    runtime.start_game.assert_awaited_once()
+    runner.device.control.close.assert_awaited_once_with(
+        runner.device.device_uid, ticket=runner.device.ticket
+    )
 
 
 async def test_trailing_disabled_and_expired_accounts_do_not_run_or_close_game(
@@ -825,9 +1170,9 @@ async def test_trailing_disabled_and_expired_accounts_do_not_run_or_close_game(
         "跳过",
     ]
     configs = list(runner.script_config.users.values())
-    assert [account.Info.RemainedDay for account in configs] == [0, -1, 0]
+    assert [account.info.remained_day for account in configs] == [0, -1, 0]
     assert runtime.start_game.await_count == 1
-    runtime.close_game.assert_not_awaited()
+    runner.device.control.close.assert_not_awaited()
 
 
 @pytest.mark.parametrize("stopped", [False, True])
@@ -863,6 +1208,250 @@ async def test_update_progress_queue_finishes_and_keeps_terminal_result(
     assert update_log.content == ["下载完成\n", "开始应用更新\n"]
     assert update_log.status == ("MaaEnd 更新被中止" if stopped else "跳过更新")
     assert user.status == ("已取消" if stopped else "完成")
+
+
+@pytest.mark.parametrize(
+    ("case", "policy"),
+    [
+        ("full_with_later", "仅失败时"),
+        ("full_single", "仅失败时"),
+        ("full_single", "任何时刻"),
+        ("full_single", "不推送"),
+        ("partial_failure", "仅失败时"),
+        ("ordinary", "仅失败时"),
+        ("ordinary", "任何时刻"),
+        ("update_cancel", "仅失败时"),
+    ],
+)
+async def test_update_failure_reports_account_tasks_and_blocked_accounts(
+    installation, runtime, monkeypatch, case, policy
+):
+    from app.core import Config
+    from app.core.notify.content import render_for_target
+    from app.execution_session.rpc_bridge import pack_payload, unpack_payload
+    from app.models.config.queue import Webhook
+    from app.models.config.setting import GlobalConfig
+    from app.models.notification.channel import DispatchResult
+
+    from auto_mas_maaend_adapter import update_takeover
+
+    root = installation
+    setting = GlobalConfig.build(
+        payload={
+            "Notify": {
+                "SendTaskResultTime": policy,
+                "IfSendStatistic": False,
+                "IfPushPlyer": True,
+            }
+        }
+    )
+    await setting.activate()
+    webhook_uid = setting.Notify_CustomWebhooks.add(
+        Webhook,
+        payload={
+            "Info": {"Name": "fixture-report"},
+            "Data": {
+                "Url": "https://fixture.invalid/never-send",
+                "Template": '{"title": "{title}", "content": "{content}"}',
+            },
+        },
+    )
+    await setting.Notify_CustomWebhooks.commit()
+    monkeypatch.setattr(Config, "setting", setting)
+
+    active = {"Info": {"IfQuickConfig": False, "RemainedDay": 2}}
+    accounts = (
+        [
+            {"Info": {"IfQuickConfig": False, "Status": False}},
+            active,
+            active,
+        ]
+        if case == "full_with_later"
+        else [active, active]
+        if case == "update_cancel"
+        else [active]
+    )
+    runner = await _build_task(root, accounts)
+    _write_queue(root, runner, ("AutoEssence",))
+
+    sent, reports = [], []
+    real_push = type(expander.Notify).push_proxy_result.__get__(expander.Notify)
+
+    async def send_payload(payload, targets, **kwargs):
+        sent.append((payload, tuple(targets)))
+        return DispatchResult()
+
+    async def observe_report(**kwargs):
+        reports.append(kwargs["report"])
+        return await real_push(**kwargs)
+
+    # Keep actual notification policy, payload construction and selection;
+    # substitute only the last transport. The fixture's local toast is fake.
+    monkeypatch.setattr(expander.Notify, "dispatch", send_payload)
+    monkeypatch.setattr(expander.Notify, "push_proxy_result", observe_report)
+    monkeypatch.setattr(expander.Publisher, "send", AsyncMock())
+    monkeypatch.setattr(
+        auto_proxy,
+        "update_maaend_after_stage",
+        update_takeover.update_maaend_after_stage,
+    )
+    loop = asyncio.get_running_loop()
+    waiting = asyncio.Event()
+    state = {}
+
+    def running_mxu(executable):
+        if case == "update_cancel":
+            loop.call_soon_threadsafe(waiting.set)
+            return [state["process"]]
+        return []
+
+    monkeypatch.setattr(update_takeover, "_find_executable_processes", running_mxu)
+    monkeypatch.setattr(
+        update_takeover,
+        "_run_update_session",
+        AsyncMock(side_effect=AssertionError("no actual update process")),
+    )
+
+    async def stage(worker, offsets):
+        process = SimpleNamespace(
+            pid=10,
+            returncode=None if case == "update_cancel" else 0,
+            stdout=asyncio.StreamReader(),
+        )
+        manager = worker.maaend_process_manager
+        manager.launched_process = process
+        state["process"] = process
+
+        async def stop_process():
+            process.returncode = -1
+
+        manager.kill.side_effect = stop_process
+        for task in runtime.launches[-1]:
+            name = task["taskName"]
+            status = "失败" if case == "partial_failure" else "完成"
+            process.stdout.feed_data(
+                f"任务开始: {name}\n任务{status}: {name}\n".encode()
+            )
+        process.stdout.feed_eof()
+
+        if case != "ordinary":
+            log = root / "debug/2026-12-09-1.log"
+            log.parent.mkdir(exist_ok=True)
+            lines = [
+                "2026-12-09 04:59:29 INFO [App] 已保存待安装更新信息: v3.5.0-beta.4",
+                "2026-12-09 05:36:58 INFO [App] 开始安装更新: MaaEnd.zip",
+            ]
+            if case != "update_cancel":
+                lines.append(
+                    "2026-12-09 05:37:20 ERROR [App] 更新安装失败: fixture permission denied"
+                )
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        await _WAIT_MAAEND_STAGE(worker, offsets)
+
+    monkeypatch.setattr(auto_proxy.AutoProxyTask, "_wait_maaend_stage", stage)
+    if case == "update_cancel":
+        runner.start()
+        try:
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+        finally:
+            await asyncio.wait_for(runner.stop(), timeout=5)
+    else:
+        await asyncio.wait_for(runner.run(), timeout=10)
+
+    assert len(runtime.launches) == 1
+    users = runner.script_info.user_list
+    first_index = 1 if case == "full_with_later" else 0
+    first = users[first_index]
+    config = list(runner.script_config.users.values())[first_index]
+    history = [call.args[0] for call in History.record.await_args_list]
+    if case in ("full_single", "full_with_later"):
+        # Account game result is complete in reports, but full workflow and
+        # scheduling counters keep their original failure/rollback semantics.
+        assert first.status == "异常"
+        assert config.Data.ProxyTimes == 0
+        assert config.Data.LastProxyStatus == "失败"
+        assert config.info.remained_day == 2
+        assert "游戏任务已完成" in first.result
+        assert "MXU 日志报告安装失败" in first.result
+        assert "游戏任务已完成" in runner.script_info.result
+        assert runner.script_info.status == "异常"
+        assert "安装状态未确认" in str(runner.error)
+        assert any(r.status == "success" for r in history)
+        assert any(r.status == "error" and "更新" in r.message for r in history)
+        if case == "full_with_later":
+            assert users[0].status == "跳过"
+            assert "用户已禁用" in users[0].result
+            assert users[2].status == "跳过"
+            assert "安装状态未确认" in users[2].result
+            assert "未执行" in users[2].result
+            assert (reports[0].completed_count, reports[0].uncompleted_count) == (1, 1)
+            assert len(sent) == 1
+            assert "游戏任务已完成" in sent[0][0].text
+            assert "安装状态未确认" in sent[0][0].text
+        else:
+            # The actual transport must receive exactly one error notification
+            # in both sending modes, with true 1/0 account counts.
+            assert not reports
+            assert len(sent) == int(policy != "不推送")
+            if sent:
+                payload = sent[0][0]
+                assert "更新失败" in payload.title
+                assert "游戏任务已完成" in payload.text
+                assert "已完成用户数：1" in payload.text
+                assert "未完成用户数：0" in payload.text
+                assert "更新失败" in payload.summary.title
+                assert payload.summary.text == "已完成用户数：1，未完成用户数：0"
+                # dev6 uses this actual serialization between the plugin and
+                # host. Exercise deferred HTML + summary + full text.
+                payload = unpack_payload(pack_payload(payload))
+                assert "MaaEnd 更新失败" in payload.html
+                assert "账号游戏任务已完成" in payload.html
+                assert "MXU 日志报告安装失败" in payload.html
+                targets = sent[0][1]
+                assert len(targets) == 1
+                channel_targets = [t for _, t in targets[0].channels]
+                webhook_target = next(
+                    t for t in channel_targets if t.id.endswith(str(webhook_uid))
+                )
+                rendered = render_for_target(
+                    payload,
+                    webhook_target.capabilities,
+                    summary_policy=webhook_target.summary_policy,
+                    use_summary_title=webhook_target.use_summary_title,
+                )
+                assert rendered.format == "text"
+                assert "更新失败" in rendered.title
+                assert "MXU 日志报告安装失败" in rendered.content
+                assert "已完成用户数：1，未完成用户数：0" in rendered.content
+                system_target = next(t for t in channel_targets if t.is_local)
+                compact = render_for_target(
+                    payload,
+                    system_target.capabilities,
+                    summary_policy=system_target.summary_policy,
+                    use_summary_title=system_target.use_summary_title,
+                )
+                assert "更新失败" in compact.title
+                assert "已完成用户数：1，未完成用户数：0" in compact.content
+    elif case == "partial_failure":
+        assert first.status == "异常"
+        assert config.Data.ProxyTimes == 0
+        assert "游戏任务已完成" not in first.result
+        assert "MXU 日志报告安装失败" in first.result
+        assert (reports[0].completed_count, reports[0].uncompleted_count) == (0, 1)
+        assert len(sent) == 1
+    elif case == "ordinary":
+        assert first.status == "完成"
+        assert config.Data.ProxyTimes == 1
+        assert runner.error is None
+        assert (reports[0].completed_count, reports[0].uncompleted_count) == (1, 0)
+        assert len(sent) == int(policy == "任何时刻")
+    else:
+        assert first.status == "已取消"
+        assert config.Data.ProxyTimes == 0
+        assert "MaaEnd 更新被中止" in first.result
+        assert "游戏任务已完成" not in first.result
+        assert "安装状态未确认" not in users[1].result
 
 
 @pytest.mark.parametrize("failure", ["swapped_install", "invalid_interface"])
@@ -950,5 +1539,344 @@ async def test_all_users_in_maintenance_leave_installation_untouched(
     assert "剩余天数不足" in expired.result
     assert journal.read_bytes() == before
     runtime.start_game.assert_not_awaited()
-    runtime.close_game.assert_not_awaited()
+    runner.device.control.close.assert_not_awaited()
     notice.assert_awaited_once()
+
+
+async def test_check_keeps_run_date_when_routes_are_reloaded(installation, monkeypatch):
+    runner = await _build_task(installation, [{"Task": {"IfAutoCollect": True}}])
+    _write_queue(installation, runner)
+    account = next(runner.script_config.users.values())
+    worker = runner.build_worker(
+        runner.script_info.user_list[0], account, device=runner.device
+    )
+    start = datetime(2026, 12, 18, 23, 59, tzinfo=UTC4)
+    account.Data.LastProxyDate = start - timedelta(days=1)
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = start
+    monkeypatch.setattr(auto_proxy, "datetime", clock)
+    routes = ["Route1", "Route2", "Route3"]
+    group = {
+        "value": "routes",
+        "configKey": "AutoCollectRoutes",
+        "options": [{"value": route} for route in routes],
+        "defaultCases": routes,
+    }
+    monkeypatch.setattr(
+        auto_proxy,
+        "get_loaded_maaend_options",
+        lambda _: {"autoCollectGroups": [group]},
+    )
+
+    assert await worker.check() is None
+    assert worker._plan_run_at == worker.auto_collect_run_at == start
+    initial_routes = worker.auto_collect_routes
+    clock.now.return_value = start + timedelta(minutes=2)
+    worker._prepare_auto_collect_routes()
+    assert worker.auto_collect_routes == initial_routes
+    assert worker.auto_collect_run_at == account.Data.LastProxyDate == start
+    assert worker.curdate == "2026-12-18"
+
+
+def test_inventory_ignores_only_zero_unknown_targets(installation):
+    loader = MaaEndResourceLoader.get_loaded(installation)
+    loader.get_options()
+    task = {}
+    limits = {"material": "10", "新材料": "0"}
+    loader.write_inventory_options(
+        task, json.dumps(limits), "ObtainScaling2", use_medication=False
+    )
+    assert task["optionValues"]["SupplyPlanLimits"]["values"] == {"material": "10"}
+
+    limits["新材料"] = "1"
+    with pytest.raises(ValueError, match="新材料"):
+        loader.write_inventory_options(
+            task, json.dumps(limits), "ObtainScaling2", use_medication=False
+        )
+
+
+async def test_check_snapshots_day_overrides_without_saving_them(
+    installation, monkeypatch
+):
+    plans = ConfigCollection.build([MaaEndPlanConfig])
+    monkeypatch.setitem(config_manager._collections, "PlanConfig", plans)
+    monkeypatch.setitem(MaaEndUserConfig.related_config, "PlanConfig", plans)
+    await plans.activate()
+    overrides = {
+        "IfAutoCollect": False,
+        "IfProtocolSpace": False,
+        "sanity_strategy": "Native",
+        "DailyOnceTasks": "[]",
+    }
+    uid = plans.add(MaaEndPlanConfig, payload={"ALL": {"Overrides": overrides}})
+    await plans.commit()
+    runner = await _build_task(installation, [{"info": {"task_plan": str(uid)}}])
+    _write_queue(installation, runner)
+    account = next(runner.script_config.users.values())
+    worker = runner.build_worker(
+        runner.script_info.user_list[0], account, device=runner.device
+    )
+    assert worker.effective_task.IfProtocolSpace
+    before = account.Task.model_dump(), account.info.model_dump()
+    assert await worker.check() is None
+    assert not worker._quick_sanity_task_enabled("ProtocolSpace")
+    assert worker.effective_sanity_strategy == "Native"
+    assert worker.effective_task.DailyOnceTasks == "[]"
+    await account.commit()
+    assert (account.Task.model_dump(), account.info.model_dump()) == before
+
+
+async def _independent_device(root):
+    games = config_manager.get_collection("games")
+    folder = root / "B"
+    folder.mkdir()
+    exe, launcher = folder / "Endfield.exe", folder / "Launcher.exe"
+    exe.touch()
+    launcher.touch()
+    uid = games.add(
+        BoundaryGame,
+        payload={
+            "info": {"type": "client", "path": str(exe), "launch_path": str(launcher)}
+        },
+    )
+    await games.commit()
+    game = games[uid]
+    device_uid = game.devices.add(GameDeviceEntry)
+    await game.devices.commit()
+    control = Mock(spec=GameControl)
+    control.config = game
+    control.is_running = AsyncMock(return_value=True)
+    independent = DeviceHandle(
+        control=control, ticket=TRIGGER_TICKET, device_uid=device_uid
+    )
+    return independent
+
+
+async def test_native_launch_keeps_upstream_path_selection(installation, monkeypatch):
+    root = installation
+    path = root / "ProtocolSpace.json"
+    data = json.loads(path.read_text(encoding="utf8"))
+    data["pretask"][0].update(
+        {
+            "exec": "agent/go-service",
+            "args": ["--pretask", "LaunchGamePC"],
+            "option": ["LaunchGamePCRegion", "LaunchGamePCLauncherPath"],
+        }
+    )
+    data["option"].update(
+        {
+            "LaunchGamePCRegion": {
+                "type": "select",
+                "cases": [{"name": "CN"}],
+                "default_case": "CN",
+            },
+            "LaunchGamePCLauncherPath": {
+                "type": "select",
+                "cases": [
+                    {"name": "Auto"},
+                    {"name": "Manual", "option": ["LaunchGamePCLauncherExe"]},
+                ],
+                "default_case": "Auto",
+            },
+            "LaunchGamePCLauncherExe": {
+                "type": "input",
+                "inputs": [
+                    {"name": "LauncherExe", "default": "", "pipeline_type": "string"}
+                ],
+            },
+        }
+    )
+    _write_json(path, data)
+    (root / "agent").mkdir(exist_ok=True)
+    (root / "agent/go-service").touch()
+    runner = await _build_task(root, [{}])
+    account = next(runner.script_config.users.values())
+    worker = runner.build_worker(runner.script_info.user_list[0], account, device=None)
+    worker.maaend_root_path = root
+    worker.launcher_game_setting_options = {
+        "LaunchGamePCLauncherPath": {"type": "select", "value": "Auto"}
+    }
+    run = AsyncMock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(auto_proxy.ProcessRunner, "run_process", run)
+    monkeypatch.setattr(auto_proxy, "push_dispatch_log", AsyncMock())
+    await worker._native_launch()
+    args = run.await_args.args
+    assert args[1:3] == ("--pretask", "LaunchGamePC")
+    options = json.loads(args[-1])
+    assert options["LaunchGamePCLauncherPath"] == "Auto"
+    assert "LaunchGamePCLauncherExe" not in options
+    assert (
+        worker.launcher_game_setting_options["LaunchGamePCLauncherPath"]["value"]
+        == "Auto"
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ordinary",
+        "install_success",
+        "install_failure",
+        "install_timeout",
+        "install_cancel",
+        "download",
+        "old",
+    ],
+)
+async def test_queue_end_preserves_active_mxu_install(
+    installation, runtime, monkeypatch, case
+):
+    from auto_mas_maaend_adapter import update_takeover
+
+    root = installation
+    interface_path = root / "interface.json"
+    interface = json.loads(interface_path.read_text(encoding="utf-8"))
+    interface["version"] = "v3.5.0-beta.3"
+    _write_json(interface_path, interface)
+    runner = await _build_task(
+        root, [{"Info": {"IfQuickConfig": False}} for _ in range(2)]
+    )
+    _write_queue(root, runner, ("AutoEssence",))
+    if case == "old":
+        # A prior installation-start line is outside the current offset.
+        old_log = root / "debug" / "2026-12-08-1.log"
+        old_log.parent.mkdir(exist_ok=True)
+        old_log.write_text(
+            "2026-12-08 05:36:58 INFO [App] 开始安装更新: old.zip\n", encoding="utf-8"
+        )
+    events = []
+    state = {"process": None, "installing": False}
+    loop = asyncio.get_running_loop()
+    install_observed = asyncio.Event()
+
+    def complete_install():
+        assert state["process"].returncode is None
+        if case == "install_success":
+            interface["version"] = "v3.5.0-beta.4"
+            _write_json(interface_path, interface)
+            result = "更新安装完成"
+            events.append("install_complete")
+        else:
+            result = "更新安装失败: fixture permission denied"
+            events.append("install_failure")
+        with state["log"].open("a", encoding="utf-8") as log:
+            log.write(f"2026-12-09 05:37:20 INFO [App] {result}\n")
+        state["installing"] = False
+        state["process"].returncode = 0
+        state["process"].stdout.feed_eof()
+
+    def running_mxu(executable):
+        process = state["process"]
+        if process is not None and process.returncode is None:
+            if state["installing"]:
+                events.append("observe_installing")
+                loop.call_soon_threadsafe(install_observed.set)
+                if case not in ("install_timeout", "install_cancel"):
+                    loop.call_soon_threadsafe(complete_install)
+            return [process]
+        return []
+
+    async def interrupted_update_session(**kwargs):
+        events.append("replacement_update")
+        raise update_takeover.MaaEndUpdateError("MXU 日志报告更新失败")
+
+    monkeypatch.setattr(update_takeover, "_find_executable_processes", running_mxu)
+    if case == "install_timeout":
+        monkeypatch.setattr(update_takeover, "_UPDATE_SESSION_TIMEOUT", 0.05)
+    monkeypatch.setattr(
+        update_takeover, "_run_update_session", interrupted_update_session
+    )
+    monkeypatch.setattr(
+        auto_proxy,
+        "update_maaend_after_stage",
+        update_takeover.update_maaend_after_stage,
+    )
+
+    async def stage_with_mxu_log(worker, offsets):
+        manager = worker.maaend_process_manager
+        process = SimpleNamespace(
+            returncode=None, stdout=asyncio.StreamReader(), pid=10
+        )
+        manager.launched_process = process
+        state["process"] = process
+        first = len(runtime.launches) == 1
+        state["installing"] = case.startswith("install_") and first
+        state["log"] = root / "debug" / f"2026-12-09-{len(runtime.launches)}.log"
+        state["log"].parent.mkdir(exist_ok=True)
+        records = [
+            "2026-12-09 05:36:53 INFO [App] 收到 state-changed，已刷新运行时状态, kind: tasks-completed"
+        ]
+        if state["installing"]:
+            records[:0] = [
+                "2026-12-09 04:59:29 INFO [App] 已保存待安装更新信息: v3.5.0-beta.4",
+                "2026-12-09 05:36:58 INFO [App] 开始安装更新: MaaEnd.zip",
+            ]
+        elif case == "download" and first:
+            records[:0] = ["2026-12-09 04:59:22 INFO [App] 开始下载更新: MaaEnd.zip"]
+        state["log"].write_text("\n".join(records) + "\n", encoding="utf-8")
+        for task in runtime.launches[-1]:
+            name = task["taskName"]
+            process.stdout.feed_data(f"任务开始: {name}\n任务完成: {name}\n".encode())
+
+        async def kill():
+            if process.returncode is None:
+                events.append(
+                    "killed_installing" if state["installing"] else "killed_hung"
+                )
+                process.returncode = -1
+                process.stdout.feed_eof()
+
+        manager.kill.side_effect = kill
+        await _WAIT_MAAEND_STAGE(worker, offsets)
+
+    monkeypatch.setattr(
+        auto_proxy.AutoProxyTask, "_wait_maaend_stage", stage_with_mxu_log
+    )
+    if case == "install_cancel":
+        runner.start()
+        try:
+            await asyncio.wait_for(install_observed.wait(), timeout=10)
+        finally:
+            await asyncio.wait_for(runner.stop(), timeout=5)
+    else:
+        await asyncio.wait_for(runner.run(), timeout=15)
+
+    assert "replacement_update" not in events, events
+    users = runner.script_info.user_list
+    if case == "install_cancel":
+        assert len(runtime.launches) == 1
+        assert users[0].status == "已取消"
+        assert users[1].status != "完成"
+        (update_log,) = [
+            record for record in users[0].logs.values() if record.phase == "Update"
+        ]
+        assert update_log.status == "MaaEnd 更新被中止"
+        assert events[-1] == "killed_installing", events
+        assert events[:-1] and set(events[:-1]) == {"observe_installing"}, events
+    elif case in ("install_failure", "install_timeout"):
+        assert len(runtime.launches) == 1
+        assert users[0].status == "异常"
+        assert users[1].status != "完成"
+        assert "安装状态未确认" in str(runner.error)
+        (update_log,) = [
+            record for record in users[0].logs.values() if record.phase == "Update"
+        ]
+        assert "MaaEnd 更新失败" in update_log.status
+        if case == "install_failure":
+            assert events == ["observe_installing", "install_failure"], events
+            assert "MXU 日志报告安装失败" in update_log.status
+        else:
+            assert events[-1] == "killed_installing", events
+            assert events[:-1] and set(events[:-1]) == {"observe_installing"}, events
+            assert "等待 MaaEnd 原进程完成安装超时" in update_log.status
+    else:
+        assert len(runtime.launches) == 2
+        assert [user.status for user in users] == ["完成", "完成"]
+        if case == "install_success":
+            assert events == [
+                "observe_installing",
+                "install_complete",
+                "killed_hung",
+            ], events
+        else:
+            assert events == ["killed_hung", "killed_hung"], events

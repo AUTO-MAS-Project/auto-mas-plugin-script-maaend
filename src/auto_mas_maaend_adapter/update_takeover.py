@@ -244,6 +244,13 @@ def read_new_mxu_logs(root_path: Path, offsets: dict[Path, int]) -> list[str]:
     return lines
 
 
+def is_mxu_installing(root_path: Path, log_offsets: dict[Path, int]) -> bool:
+    """判断本轮 MXU 是否已开始且尚未结束安装，保持接管自己的日志偏移。"""
+    progress = _UpdateProgress()
+    progress.read(read_new_mxu_logs(root_path, log_offsets.copy()))
+    return progress.state == "installing"
+
+
 async def _run_update_session(
     root_path: Path,
     target_version: str | None,
@@ -275,9 +282,7 @@ async def _run_update_session(
     with _prepare_session_config(config_path, keep_logs=keep_logs):
         try:
             launched_at = time.time()
-            await process_manager.open_process(
-                executable, cwd=root_path, retain_desktop_descendants=True
-            )
+            await process_manager.open_process(executable, cwd=root_path)
             if on_launched is not None:
                 on_launched()
             first_process = process_manager.launched_process

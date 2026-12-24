@@ -34,7 +34,7 @@
 mxu-MaaEnd.json 的任务开关与选项，不在 ConfigFile 中——侧车让「MAS 账号
 配置备份」真正覆盖用户在 MAS 页面配的东西，恢复时随文件一起回滚并回填
 表单（对齐 ok-ww 覆盖层模式）。MAS 配置目录 owner 由用户当前的
-``Info.Base`` 决定（shared=Default 共享、independent=独立目录、native=无 MAS 配置），
+``info.mode`` 决定（shared=Default 共享、independent=独立目录、native=无 MAS 配置），
 解析逻辑见 ``restore_service``。时间戳快照、指纹去重、保留清理与整目录
 恢复的通用逻辑由公共模块 ``app.utils.common.config.archive`` 提供（默认每池保留
 10 份），本模块只保留 MaaEnd 特有的 owner 目录布局、覆盖层侧车、恢复
@@ -111,6 +111,15 @@ def mas_config_dir(script_id: str, owner: str) -> Path:
 
 # ══════════════════ MAS 配置（池按账号，目标路径按 owner） ══════════════════
 
+# 归档保留旧键名，运行时读取账号的当前字段。
+_INFO_FIELDS = {
+    "Base": "mode",
+    "Id": "id",
+    "IfQuickConfig": "if_quick_config",
+    "SanityStrategy": "sanity_strategy",
+    "SanityMode": "sanity_mode",
+    "AutoEssenceMode": "auto_essence_mode",
+}
 _OVERLAY_INFO_KEYS = (
     "Base",
     "Id",
@@ -291,11 +300,14 @@ def read_overlay_values(config: ConfigEntry) -> dict:
     config = config.effective
     values: dict = {}
     for group, keys in _OVERLAY_KEY_GROUPS.items():
-        fields = getattr(config, group).model_dump(
-            mode="json", include=set(keys), context={"audience": "export"}
+        section = config.info if group == "Info" else getattr(config, group)
+        fields = section.model_dump(
+            mode="json",
+            include=set(_INFO_FIELDS.values()) if group == "Info" else set(keys),
+            context={"audience": "export"},
         )
         for key in keys:
-            if (value := fields[key]) is not None:
+            if (value := fields[_INFO_FIELDS.get(key, key)]) is not None:
                 values[key] = value
     return values
 
@@ -333,9 +345,7 @@ def collect_mas_files(
     if mas_dir.is_dir():
         files.update(_utils_config_archive.dir_files(mas_dir))
     if overlay:
-        files[_utils_config_archive.OVERLAY_SIDECAR_NAME] = json.dumps(
-            overlay, ensure_ascii=False, indent=2
-        )
+        files["_mas_overlay.json"] = json.dumps(overlay, ensure_ascii=False, indent=2)
     return files
 
 
@@ -354,7 +364,7 @@ def archive_mas_backup(
     Default 目录、independent 来源用独立目录）——池与目标解耦。
     侧车参与指纹：只改表单覆盖层字段、未动 ConfigFile 时同样新建归档
     （内存 JSON 直接入档，免临时文件）。
-    ``base`` 为归档时点的配置来源（当前 ``Info.Base``）：tri_state 池靠
+    ``base`` 为归档时点的配置来源（当前 ``info.mode``）：tri_state 池靠
     备份标注做跨来源恢复的来源切换，运行前/恢复前 force 归档同样必须
     带上，否则该备份会被当成旧版无标注条目、恢复时不切来源。
     目录不存在或为空时无可恢复内容，返回 ``None``；``force=True`` 恢复前
@@ -416,9 +426,7 @@ def restore_mas_backup(
     managed = [
         rel
         for rel in _utils_config_archive.dir_files(backup_dir)
-        if rel
-        not in _utils_config_archive.META_FILE_NAMES
-        | {_utils_config_archive.OVERLAY_SIDECAR_NAME}
+        if rel not in _utils_config_archive.META_FILE_NAMES | {"_mas_overlay.json"}
     ]
     if managed:
         _utils_config_archive.restore_dir(
@@ -426,9 +434,7 @@ def restore_mas_backup(
         )
         restored_overlay = read_overlay_sidecar(mas_dir)
         if restored_overlay is not None:
-            (mas_dir / _utils_config_archive.OVERLAY_SIDECAR_NAME).unlink(
-                missing_ok=True
-            )
+            (mas_dir / "_mas_overlay.json").unlink(missing_ok=True)
     else:
         restored_overlay = read_overlay_sidecar(backup_dir)
     logger.info(f"账号 {user_id} 的 MAS 配置已恢复备份 {ts}")
