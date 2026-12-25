@@ -40,16 +40,16 @@ LOCALES = ("zh-CN", "zh-TW", "en-US", "ja-JP", "de-DE", "sv-SE")
 
 def frontend_mount():
     gate = CallGate()
-    frontend = MountedFrontend.load(
-        PACKAGE, NAME, "MaaEnd", "MaaEndPlanConfig", gate, block_pages={"game", "user"}
-    )
+    frontend = MountedFrontend.load(PACKAGE, NAME, "MaaEnd", "MaaEndPlanConfig", gate)
     assert frontend is not None
     assert frontend.diagnostics == []
-    assert frontend.block_pages == {"game", "user"}
     assert [
         (binding.surface, binding.scriptType, binding.planType, binding.page)
         for binding in frontend.bindings
     ] == [
+        ("script", "MaaEnd", None, "game"),
+        ("setup", "MaaEnd", None, "game"),
+        ("user", "MaaEnd", None, "user"),
         ("plan", None, "MaaEndPlanConfig", "plan"),
     ]
     return frontend
@@ -84,7 +84,14 @@ async def test_built_panels_served_for_native_mount(monkeypatch, tmp_path):
         for page in sorted(PAGES):
             page_info = frontend.pages[page]["web"]
             assert page_info.panelApi == 2
-            assert page_info.entry == f"{page}.js"
+            if page == "plan":
+                assert page_info.entry == "plan.js"
+                assert not page_info.components
+                assert not page_info.blueprint
+            else:
+                assert page_info.entry is None
+                assert page_info.components[f"maaend-{page}"].entry == f"{page}.js"
+                assert page_info.blueprint
             assert page_info.styles == [f"{page}.css"]
 
             js_resp = await client.get(f"{root}/{page}.js")
@@ -161,21 +168,17 @@ async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
     script_id, script = await config.add_script("MaaEnd")
     user_id, user = await config.add_user(str(script_id))
     plan_id, plan = await config.add_plan("MaaEndPlanConfig")
+    game_mount = frontend.surface_mount(name=NAME, page="game")
     user_mount = frontend.surface_mount(name=NAME, page="user")
     plan_mount = frontend.surface_mount(name=NAME, page="plan")
     script_ui = config_editor_context(script)
-    assert script_ui.blocks is not None
-    assert script_ui.blocks[1].mount == frontend.surface_mount(name=NAME, page="game")
-    assert script_ui.blocks[1].fallbackGroups == ["game_settings", "game"]
-    assert not script_ui.frontendSurfaces
+    assert script_ui.frontendSurfaces == {"script": game_mount, "setup": game_mount}
     hints = script._get_ui_hints()
     assert "Game" not in hints
     assert hints["game_settings"][0]["field"] == "controller_type"
     assert "account_transition_method" in {item["field"] for item in hints["run"]}
     user_ui = config_editor_context(user)
-    assert user_ui.blocks is not None
-    assert user_ui.blocks[0].mount == user_mount
-    assert not user_ui.frontendSurfaces
+    assert user_ui.frontendSurfaces == {"user": user_mount}
     assert "ScriptConfig" in user.info.supported_modes
     assert all(
         hint["field"] != "edit_native"
@@ -186,7 +189,6 @@ async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
         ("native", "script"),
     ]
     plan_ui = config_editor_context(plan)
-    assert plan_ui.blocks is None
     assert plan_ui.frontendSurfaces == {"plan": plan_mount}
     assert any(
         hint["field"] == "key" and hint["editable"]

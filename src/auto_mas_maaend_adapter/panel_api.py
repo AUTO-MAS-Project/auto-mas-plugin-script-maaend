@@ -24,11 +24,11 @@ def _authorize(request: Request, entry, page: str) -> None:
         or request.headers.get("x-plugin-ui-page") != page
     ):
         raise HTTPException(403, "面板与配置类型不匹配")
-    mount = (
-        Plugin.frontend_block_pages(entry)
-        if page in ("user", "game")
-        else Plugin.resolve_frontend_surfaces(entry)
-    ).get(page)
+    surfaces = Plugin.resolve_frontend_surfaces(entry)
+    candidates = ("script", "setup") if page == "game" else (page,)
+    mount = next(
+        (m for s in candidates if (m := surfaces.get(s)) and m.pageId == page), None
+    )
     if mount is None or mount.activationId != request.headers.get(
         "x-plugin-ui-activation"
     ):

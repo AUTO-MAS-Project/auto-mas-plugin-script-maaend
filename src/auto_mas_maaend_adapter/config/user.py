@@ -27,8 +27,6 @@ from typing import Annotated, Any, ClassVar, Literal
 from uuid import UUID
 
 from auto_mas_core import (
-    DeclarativeBlock,
-    PluginBlock,
     TagItem,
     UiVisibility,
     UserEntry,
@@ -159,11 +157,6 @@ def _tag_remained_days(config: Any) -> dict:
 
 
 class MaaEndUserConfig(UserEntry):
-    ui_blocks = (
-        PluginBlock("user", ("info", "game", "task", "action")),
-        DeclarativeBlock(("notify",)),
-    )
-
     @ui_visibility("game.device_id")
     def _inherited_device_visibility(self) -> UiVisibility:
         # 账号可从继承直接改绑到另一实例，两个字段由同一笔草稿成对保存。
