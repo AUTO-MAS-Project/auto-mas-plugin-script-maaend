@@ -6,11 +6,11 @@
         "panelApi": 2,
         "styles": ["game.css"],
         "components": {
-          "maaend-game": { "kind": "block", "entry": "game.js" }
+          "maaend_adapter:game": { "kind": "block", "entry": "game.js" }
         },
         "blueprint": [
           { "use": "declarative-group", "props": { "groups": ["info", "action"] } },
-          { "use": "maaend-game" },
+          { "use": "maaend_adapter:game" },
           { "use": "declarative-group", "props": { "groups": ["execution_session", "run", "program_update"] } }
         ]
       }
@@ -20,10 +20,10 @@
         "panelApi": 2,
         "styles": ["user.css"],
         "components": {
-          "maaend-user": { "kind": "block", "entry": "user.js" }
+          "maaend_adapter:user": { "kind": "block", "entry": "user.js" }
         },
         "blueprint": [
-          { "use": "maaend-user" },
+          { "use": "maaend_adapter:user" },
           { "use": "script-hooks" },
           { "use": "notify" }
         ]
