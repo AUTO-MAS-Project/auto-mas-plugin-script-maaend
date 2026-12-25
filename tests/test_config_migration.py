@@ -5,7 +5,6 @@ from uuid import UUID
 
 import pytest
 from app.config import ConfigCollection, config_manager
-from app.models.config import MaaEndConfig as BuiltinMaaEndConfig
 from app.utils import io
 from pydantic import ValidationError
 
@@ -31,17 +30,21 @@ def test_plan_preserves_explicit_overrides_and_legacy_slots():
             "Info": {"Mode": "Weekly"},
         }
     )
-    assert set(normalized["Tuesday"]) == {"Key"}
+    assert set(normalized["tuesday"]) == {"key"}
     plan = MaaEndPlanConfig.model_validate(normalized)
-    assert plan.get_current_overrides(datetime(2026, 12, 14)) == overrides
+    assert plan.get_current_overrides(datetime(2026, 12, 14)) == {
+        "if_auto_collect": False,
+        "seize_delivery_jobs_reward": 0,
+        "auto_collect_routes": [],
+    }
     assert plan.get_current_overrides(datetime(2026, 12, 15)) == {}
     with pytest.raises(ValidationError, match="extra_forbidden"):
         MaaEndPlanConfig.model_validate({"Day31": {"Overrides": {"unknown": True}}})
-    with pytest.raises(ValidationError, match="DailyOnceTasks"):
+    with pytest.raises(ValidationError, match="daily_once_tasks"):
         MaaEndPlanConfig.model_validate(
             {"ALL": {"Overrides": {"DailyOnceTasks": "not-json"}}}
         )
-    with pytest.raises(ValidationError, match="SupplyPlanLimits"):
+    with pytest.raises(ValidationError, match="supply_plan_limits"):
         MaaEndPlanConfig.model_validate(
             {"ALL": {"Overrides": {"SupplyPlanLimits": "[]"}}}
         )
@@ -65,7 +68,7 @@ def test_day_override_follows_task_plan_only(monkeypatch):
             }
         }
     )
-    assert user.get_effective_day_overrides() == {"DailyOnceTasks": '["task"]'}
+    assert user.get_effective_day_overrides() == {"daily_once_tasks": '["task"]'}
     del plans["task"]
     assert user.get_effective_day_overrides() == {}
     user.info.task_plan = "Fixed"
@@ -86,8 +89,8 @@ def test_script_payload_moves_user_data_to_users():
 
 
 @pytest.mark.asyncio
-async def test_saved_accounts_can_still_be_read_by_the_builtin_adapter(tmp_path):
-    """同一份磁盘配置可供插件版和旧内置版读取，接口仍用 users。"""
+async def test_saved_accounts_only_write_current_fields(tmp_path):
+    """读取旧账号后，磁盘和接口都只写现行格式，保留原账号标识。"""
     script_id = UUID("1a79b6d8-11c1-4c8b-b729-13247f019cc4")
     user_id = UUID("6b45f422-3276-4853-989f-22b7cc2d9e2a")
     path = tmp_path / "scripts.yaml"
@@ -116,15 +119,15 @@ async def test_saved_accounts_can_still_be_read_by_the_builtin_adapter(tmp_path)
     api = script.model_dump()
     assert api["users"]["data"][str(user_id)]["info"]["name"] == "在新版改名"
     assert "UserData" not in api
-    old_scripts = ConfigCollection.build(
-        [BuiltinMaaEndConfig], payload=io.read_dict_file(path)
-    )
-    await old_scripts.activate()
+    saved = io.read_dict_file(path)["data"][str(script_id)]
+    assert "UserData" not in saved
+    account = saved["users"]["data"][str(user_id)]
+    assert not {"Info", "Notify", "Data", "Task"} & account.keys()
+    assert {"info", "task", "data", "notify"} <= account.keys()
+    assert account["info"]["name"] == "在新版改名"
     reloaded = ConfigCollection.build([MaaEndConfig], payload=io.read_dict_file(path))
     await reloaded.activate()
     assert reloaded[script_id].users[user_id].info.name == "在新版改名"
-    assert list(old_scripts[script_id].UserData.keys()) == [user_id]
-    assert old_scripts[script_id].UserData[user_id].Info.Name == "在新版改名"
 
 
 @pytest.mark.asyncio
@@ -160,7 +163,7 @@ async def test_maaend_plan_http_supports_both_create_names_and_legacy_consumer(
 
 def test_legacy_display_keys_do_not_override_device_expectations():
     model = MaaEndConfig.GameFields.model_validate({"RestoreResolution": "Fullscreen"})
-    assert not model.SetResolution and model.AutoHDR == "Unchanged"
+    assert not model.set_resolution and model.auto_hdr == "Unchanged"
     assert "RestoreResolution" not in model.model_dump()
 
 
@@ -188,7 +191,7 @@ def test_plan_name_projects_to_info():
                     "OperatorProgression": "OperatorEXP",
                 }
             }
-        )["ALL"]["Key"]["SanityTaskType"]
+        )["all"]["key"]["sanity_task_type"]
         == "OperatorProgression"
     )
 
@@ -209,12 +212,12 @@ def test_plan_payload_expands_legacy_days_container():
         }
     )
     assert "Days" not in normalized
-    assert normalized["Monday"]["Key"]["SanityTaskType"] == "Essence"
-    assert normalized["Friday"]["Key"]["SanityTaskType"] == "Essence"
-    assert normalized["Day3"]["Key"]["OperatorProgression"] == "Promotions"
+    assert normalized["monday"]["key"]["sanity_task_type"] == "Essence"
+    assert normalized["friday"]["key"]["sanity_task_type"] == "Essence"
+    assert normalized["day_3"]["key"]["operator_progression"] == "Promotions"
     plan = MaaEndPlanConfig.model_validate(normalized)
-    assert plan.Monday.Key.SanityTaskType == "Essence"
-    assert plan.Day3.Key.OperatorProgression == "Promotions"
+    assert plan.monday.key.sanity_task_type == "Essence"
+    assert plan.day_3.key.operator_progression == "Promotions"
 
 
 def test_plan_payload_ignores_unknown_days_names():
@@ -272,13 +275,15 @@ async def test_host_migrates_current_execution_session_targets(
 
     script = scripts[script_id]
     assert script.execution_session.target == expected_target
-    assert script.Run.HardTimeLimit == 30
-    assert "ExecutionSession" not in script.model_dump()["Run"]
+    assert script.run.hard_time_limit == 30
+    assert "ExecutionSession" not in script.model_dump()["run"]
     assert setting.DesktopSession.Targets == []
 
 
 @pytest.mark.asyncio
-async def test_bound_game_options_and_save_follow_controller(monkeypatch):
+async def test_bound_game_options_and_save_follow_controller(
+    monkeypatch, tmp_path_factory
+):
     from uuid import uuid4
 
     from app.config import ConfigAggregateError
@@ -312,7 +317,10 @@ async def test_bound_game_options_and_save_follow_controller(monkeypatch):
         MaaEndConfig,
         uid=uid,
         payload={
-            "Info": {"Name": "测试托管"},
+            "Info": {
+                "Name": "测试托管",
+                "Path": str(tmp_path_factory.mktemp("valid-install")),
+            },
             "Game": {"ControllerType": "Win32-Front", "SetResolution": True},
         },
     )
@@ -322,6 +330,7 @@ async def test_bound_game_options_and_save_follow_controller(monkeypatch):
     await script.users.commit()
     user = script.users[user_id]
     assert script.info.name == "测试托管"
+    assert script.info.path is not None
     get_collection = config_manager.get_collection
     monkeypatch.setattr(
         config_manager,
@@ -339,20 +348,122 @@ async def test_bound_game_options_and_save_follow_controller(monkeypatch):
     async def select(entry, target):
         await entry.update(entry.validate_update({"game": {"game_id": str(target)}}))
 
-    assert options(script) == {"-", str(launcher)}
-    assert options(user) == {"-", str(launcher)}
+    assert options(script) == {str(launcher)}
+    assert options(user) == {str(launcher)}
     for entry in (script, user):
         with pytest.raises(ConfigAggregateError, match="控制器不匹配"):
             await select(entry, win)
         assert entry.game.game_id == "-"
+    await select(user, launcher)
     await select(script, launcher)
-    assert "@parent" in options(user)
+    assert user.game.game_id == "@parent"
+    assert options(user) == {"@parent"}
+    with pytest.raises(ConfigAggregateError, match="控制器不匹配"):
+        await select(user, launcher)
     await select(user, "@parent")
     assert user.game.expect is None
     assert script.game.expect["resolution"]["width"] == 1280
-    await script.update(script.validate_update({"Game": {"ControllerType": "ADB"}}))
-    assert script.game.game_id == launcher
-    assert options(user) == {"-", str(emulator)}
+    await script.update(
+        script.validate_update({"game_settings": {"controller_type": "ADB"}})
+    )
+    assert script.game.game_id == "-"
+    assert options(user) == {str(emulator)}
     await select(script, emulator)
-    assert "@parent" in options(user)
+    # 模拟器可另选实例，因此账号仍能选托管的同一模拟器。
+    assert options(user) == {"@parent", str(emulator)}
     assert script.game.expect is None
+    await script.update(
+        script.validate_update({"Run": {"account_transition_method": "ExitEmulator"}})
+    )
+    await script.update(
+        script.validate_update({"game_settings": {"controller_type": "Win32-Front"}})
+    )
+    assert script.run.account_transition_method == "ExitGame"
+
+
+@pytest.mark.parametrize(
+    ("old", "expected"),
+    [(None, "ExitGame"), ("NoAction", "NoAction"), ("ExitGame", "ExitGame")],
+)
+async def test_old_transition_is_preserved_without_changing_manual_stop(old, expected):
+    run = {"AccountSwitchMethod": "MAS"}
+    if old is not None:
+        run["TaskTransitionMethod"] = old
+    config = MaaEndConfig.build(payload={"Run": run, "Game": {"CloseOnFinish": True}})
+    await config.activate()
+    assert config.run.account_transition_method == expected
+    assert not config.game_settings.close_on_manual_stop
+    assert "TaskTransitionMethod" not in config.run.model_dump()
+    assert "AccountSwitchMethod" not in config.run.model_dump()
+    assert "CloseOnFinish" not in config.game.model_dump()
+    payload = {
+        "Run": {**run, "account_transition_method": "ExitGame"},
+        "Game": {"close_on_manual_stop": True},
+    }
+    normalized = MaaEndConfig.normalize_payload(payload)
+    assert MaaEndConfig.normalize_payload(normalized) == normalized
+    assert normalized["run"] == {"account_transition_method": "ExitGame"}
+    assert normalized["game_settings"]["close_on_manual_stop"]
+
+
+async def test_game_settings_merge_without_replacing_binding_or_new_values():
+    source = {
+        "Game": {
+            "ControllerType": "ADB",
+            "AutoHDR": "Disable",
+            "WaitTime": 75,
+            "SetResolution": True,
+            "CloseOnFinish": True,
+        },
+        "game": {
+            "game_id": "-",
+            "device_id": "-",
+            "controller_type": "Win32-Front",
+            "wait_time": 96,
+        },
+    }
+    entry = MaaEndConfig.build(payload=source)
+    await entry.activate()
+    assert entry.game_settings.wait_time == 96
+    assert entry.game_settings.controller_type == "Win32-Front"
+    assert (
+        entry.game_settings.auto_hdr == "Disable" and entry.game_settings.set_resolution
+    )
+    assert not entry.game_settings.close_on_manual_stop
+    saved = await entry.to_dict()
+    assert "Game" not in saved
+    assert saved["game"]["game_id"] == saved["game"]["device_id"] == "-"
+    assert not (saved["game"].keys() & saved["game_settings"].keys())
+    assert saved["game_settings"]["wait_time"] == 96
+    assert source["Game"]["WaitTime"] == 75
+
+    # 再次读取混合版本时，现行显式设置优先于旧值。
+    source["game_settings"] = {"wait_time": 120, "set_resolution": False}
+    current = MaaEndConfig.normalize_payload(source)
+    assert current == MaaEndConfig.normalize_payload(current)
+    assert current["game_settings"]["wait_time"] == 120
+    assert current["game_settings"]["set_resolution"] is False
+
+
+@pytest.mark.parametrize(
+    ("device", "reason", "inherited"),
+    [
+        ("A", "", True),
+        ("-", "", True),
+        ("B", "", False),
+        ("A", "原设备不可用", False),
+    ],
+)
+def test_migration_inherits_only_the_same_instance(device, reason, inherited):
+    binding = {"game_id": "game", "device_id": device, "unavailable_reason": reason}
+    normalized = MaaEndConfig.normalize_payload(
+        {
+            "game": {"game_id": "game", "device_id": "A"},
+            "users": {"data": {"user": {"game": dict(binding)}}},
+        }
+    )
+    migrated = normalized["users"]["data"]["user"]["game"]
+    if inherited:
+        assert (migrated["game_id"], migrated["device_id"]) == ("@parent", "-")
+    else:
+        assert migrated == binding

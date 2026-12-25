@@ -14,6 +14,7 @@ const props = defineProps<{
   min?: number
   max?: number
   step?: number
+  unit?: string
   live?: boolean
   nullable?: boolean
   disabled?: boolean
@@ -179,6 +180,7 @@ function handleMultiSelect(next: unknown) {
       :status="live && invalidNumber ? 'error' : undefined"
       :aria-invalid="live && invalidNumber"
       :step="step"
+      :addon-after="unit"
       :placeholder="placeholder"
       :disabled="disabled"
       style="width: 100%"

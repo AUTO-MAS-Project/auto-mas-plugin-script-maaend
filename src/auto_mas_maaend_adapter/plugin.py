@@ -76,8 +76,8 @@ def execution_session_check(
     del context
     if not isinstance(config, MaaEndConfig):
         return "unsupported_config"
-    path = config.Info.Path
-    controller = str(config.Game.ControllerType or "").strip()
+    path = config.info.path
+    controller = str(config.game_settings.controller_type or "").strip()
     if path is None or not controller:
         return "unsupported_config"
 
@@ -150,8 +150,8 @@ class Plugin(ScriptAdapterPlugin):
 
         def on_script_change(sender, event) -> None:
             if (event.group, event.field) in {
-                ("Info", "Path"),
-                ("Game", "ControllerType"),
+                ("info", "path"),
+                ("game_settings", "controller_type"),
             }:
                 config_manager.on_commit(partial(schedule, sender))
 

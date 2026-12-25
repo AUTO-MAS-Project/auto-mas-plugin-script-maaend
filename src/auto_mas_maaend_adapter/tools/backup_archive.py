@@ -54,6 +54,7 @@ from auto_mas_core.host.utils import (
     get_logger,
 )
 from auto_mas_core.host.utils_common_config import archive as _utils_config_archive
+from pydantic.alias_generators import to_snake
 
 read_overlay_sidecar = _utils_config_archive.read_overlay_sidecar
 
@@ -111,7 +112,7 @@ def mas_config_dir(script_id: str, owner: str) -> Path:
 
 # ══════════════════ MAS 配置（池按账号，目标路径按 owner） ══════════════════
 
-# 归档保留旧键名，运行时读取账号的当前字段。
+# 预览使用 MaaEnd 任务标识，归档和恢复使用当前配置字段。
 _INFO_FIELDS = {
     "Base": "mode",
     "Id": "id",
@@ -128,7 +129,7 @@ _OVERLAY_INFO_KEYS = (
     "SanityMode",
     "AutoEssenceMode",
 )
-"""MAS 页面基础字段（UserData.Info）：来源仅预览，账号/覆写常规配置/理智模式参与回填"""
+"""MAS 页面基础字段（users.info）：来源仅预览，账号/覆写常规配置/理智模式参与回填"""
 
 _OVERLAY_SANITY_KEYS = (
     "SanityTaskType",
@@ -142,7 +143,7 @@ _OVERLAY_SANITY_KEYS = (
     "SupplyPlanLimits",
     "ProtocolSpaceObtainModeClaim",
 )
-"""理智任务选项字段（UserData.Task，覆写常规配置开启时运行时写入任务选项）"""
+"""理智任务选项字段（users.task，覆写常规配置开启时运行时写入任务选项）"""
 
 _OVERLAY_TASK_KEYS = (
     *(f"If{task}" for task in MAAEND_TASKS),
@@ -156,7 +157,7 @@ _OVERLAY_TASK_KEYS = (
     "DailyOnceTasks",
     *_OVERLAY_SANITY_KEYS,
 )
-"""覆写常规配置覆盖层字段（UserData.Task，运行时覆盖进 mxu-MaaEnd.json 任务开关与选项）"""
+"""覆写常规配置覆盖层字段（users.task，运行时覆盖进 mxu-MaaEnd.json 任务开关与选项）"""
 
 _OVERLAY_KEY_GROUPS = {"Info": _OVERLAY_INFO_KEYS, "Task": _OVERLAY_TASK_KEYS}
 """侧车字段的配置段归属（两组键名无交集，侧车内平铺存储）"""
@@ -164,6 +165,11 @@ _OVERLAY_KEY_GROUPS = {"Info": _OVERLAY_INFO_KEYS, "Task": _OVERLAY_TASK_KEYS}
 _OVERLAY_KEY_GROUP = {
     key: group for group, keys in _OVERLAY_KEY_GROUPS.items() for key in keys
 }
+
+_OVERLAY_FIELDS = {
+    key: _INFO_FIELDS.get(key, to_snake(key)) for key in _OVERLAY_KEY_GROUP
+}
+_OVERLAY_LABELS = {name: key for key, name in _OVERLAY_FIELDS.items()}
 
 _OVERLAY_PREVIEW_ONLY_KEYS = {"Base"}
 """仅预览不回填的字段：配置文件来源决定恢复目标目录，恢复时以当前值为准"""
@@ -300,33 +306,41 @@ def read_overlay_values(config: ConfigEntry) -> dict:
     config = config.effective
     values: dict = {}
     for group, keys in _OVERLAY_KEY_GROUPS.items():
-        section = config.info if group == "Info" else getattr(config, group)
+        section = config.info if group == "Info" else config.task
         fields = section.model_dump(
             mode="json",
-            include=set(_INFO_FIELDS.values()) if group == "Info" else set(keys),
+            include={_OVERLAY_FIELDS[key] for key in keys},
             context={"audience": "export"},
         )
-        for key in keys:
-            if (value := fields[_INFO_FIELDS.get(key, key)]) is not None:
-                values[key] = value
+        values.update(
+            {key: value for key, value in fields.items() if value is not None}
+        )
     return values
 
 
 def group_overlay(overlay: dict) -> dict[str, dict]:
-    """把平铺的侧车字段按配置段分组（恢复回填 UserData 用）。
+    """把平铺的侧车字段按配置段分组（恢复回填账号配置用）。
 
     仅预览字段（配置文件来源等）不回填：恢复目标目录由当前模式决定，
     回填旧值会静默改变 shared/independent/native 三态。
     """
 
     grouped: dict[str, dict] = {}
-    for key, value in overlay.items():
+    for field, value in overlay.items():
+        key = _OVERLAY_LABELS.get(field, field)
         if key in _OVERLAY_PREVIEW_ONLY_KEYS:
             continue
         grouped.setdefault(_OVERLAY_KEY_GROUP.get(key, "Task"), {})[key] = value
     from auto_mas_core.host.models_config_shared import migrate_maaend_sanity_tasks
 
-    return migrate_maaend_sanity_tasks(grouped)
+    return {
+        group.lower(): {
+            _OVERLAY_FIELDS[key]: value
+            for key, value in fields.items()
+            if key in _OVERLAY_FIELDS
+        }
+        for group, fields in migrate_maaend_sanity_tasks(grouped).items()
+    }
 
 
 def collect_mas_files(
@@ -904,6 +918,7 @@ def build_overlay_summary(
     不受覆写常规配置影响）。分区无行时整体省略（旧版备份可能只有部分字段）。
     """
 
+    overlay = {_OVERLAY_LABELS.get(key, key): value for key, value in overlay.items()}
     quick_config_on = bool(overlay.get("IfQuickConfig"))
     sections: list[dict] = []
 

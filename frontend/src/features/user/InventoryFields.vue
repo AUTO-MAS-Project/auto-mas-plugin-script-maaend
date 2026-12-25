@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { taskOptions } from '../../shared/fields'
 import { computed, onScopeDispose, reactive, ref, watch } from 'vue'
 import { SearchOutlined } from '@ant-design/icons-vue'
 import { NoData } from '@auto-mas/ui'
@@ -22,7 +23,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ change: [field: string, value: ConfigValue] }>()
 const t = (key: string, params?: Record<string, string | number>) => translate(props.panel, key, params)
-const task = computed(() => props.panel.values.value.Task)
+const task = computed(() => taskOptions(props.panel.values.value.task))
 const overrides = computed(() =>
   readInventoryTargets(props.limits ?? task.value?.SupplyPlanLimits)
 )
@@ -56,7 +57,7 @@ const isActive = (key: string) => isInventoryTargetActive(targets.value?.[key])
 const plannedCount = computed(() => props.inventory.inputs.filter(item => isActive(item.value)).length)
 const columns = computed(() => [
   { title: t('inventoryMaterial'), dataIndex: 'label', key: 'label' },
-  { title: t('inventoryTarget'), key: 'target', width: 160 },
+  { title: t('inventoryTarget.label'), key: 'target', width: 160 },
   { title: t('inventoryParticipation'), key: 'participation', width: 120 },
 ])
 
@@ -202,11 +203,12 @@ async function repair() {
               <template v-if="column.key === 'target'">
                 <a-input-number
                   class="inventory-target"
+                  :addon-after="t('inventoryTarget.unit')"
                   :value="draftValue(record.value)"
                   string-mode
                   :status="invalidDraft(record.value) ? 'error' : undefined"
                   :disabled="disabled || targets === null"
-                  :aria-label="`${record.label} ${t('inventoryTarget')}`"
+                  :aria-label="`${record.label} ${t('inventoryTarget.label')}`"
                   :aria-invalid="invalidDraft(record.value)"
                   @update:value="drafts[record.value] = $event"
                   @blur="setTarget(record.value)"

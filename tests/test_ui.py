@@ -22,6 +22,7 @@ from app.models.config import PluginRecord, PluginRegistryCollection
 from app.plugin.calls import CallGate
 from app.plugin.frontend import MountedFrontend
 from app.plugin.http import HttpRegistry
+from app.plugin.runtime.markers import PluginMarker
 from app.plugin.runtime.metadata import parse_to_plugin_record
 from app.plugin.types import PluginState
 from fastapi import FastAPI
@@ -33,22 +34,22 @@ NAME = "maaend_adapter"
 MODULE = "auto_mas_maaend_adapter"
 SOURCE = Path(__file__).resolve().parents[1]
 PACKAGE = Path(auto_mas_maaend_adapter.__file__).resolve().parent
-PAGES = {"script", "user", "plan"}
+PAGES = {"game", "user", "plan"}
 LOCALES = ("zh-CN", "zh-TW", "en-US", "ja-JP", "de-DE", "sv-SE")
 
 
 def frontend_mount():
     gate = CallGate()
-    frontend = MountedFrontend.load(PACKAGE, NAME, "MaaEnd", "MaaEndPlanConfig", gate)
+    frontend = MountedFrontend.load(
+        PACKAGE, NAME, "MaaEnd", "MaaEndPlanConfig", gate, block_pages={"game", "user"}
+    )
     assert frontend is not None
     assert frontend.diagnostics == []
-    assert frontend.block_pages == frozenset()
+    assert frontend.block_pages == {"game", "user"}
     assert [
         (binding.surface, binding.scriptType, binding.planType, binding.page)
         for binding in frontend.bindings
     ] == [
-        ("script", "MaaEnd", None, "script"),
-        ("user", "MaaEnd", None, "user"),
         ("plan", None, "MaaEndPlanConfig", "plan"),
     ]
     return frontend
@@ -160,15 +161,21 @@ async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
     script_id, script = await config.add_script("MaaEnd")
     user_id, user = await config.add_user(str(script_id))
     plan_id, plan = await config.add_plan("MaaEndPlanConfig")
-    script_mount = frontend.surface_mount(name=NAME, page="script")
     user_mount = frontend.surface_mount(name=NAME, page="user")
     plan_mount = frontend.surface_mount(name=NAME, page="plan")
     script_ui = config_editor_context(script)
-    assert script_ui.blocks is None
-    assert script_ui.frontendSurfaces == {"script": script_mount}
+    assert script_ui.blocks is not None
+    assert script_ui.blocks[1].mount == frontend.surface_mount(name=NAME, page="game")
+    assert script_ui.blocks[1].fallbackGroups == ["game_settings", "game"]
+    assert not script_ui.frontendSurfaces
+    hints = script._get_ui_hints()
+    assert "Game" not in hints
+    assert hints["game_settings"][0]["field"] == "controller_type"
+    assert "account_transition_method" in {item["field"] for item in hints["run"]}
     user_ui = config_editor_context(user)
-    assert user_ui.blocks is None
-    assert user_ui.frontendSurfaces == {"user": user_mount}
+    assert user_ui.blocks is not None
+    assert user_ui.blocks[0].mount == user_mount
+    assert not user_ui.frontendSurfaces
     assert "ScriptConfig" in user.info.supported_modes
     assert all(
         hint["field"] != "edit_native"
@@ -182,14 +189,14 @@ async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
     assert plan_ui.blocks is None
     assert plan_ui.frontendSurfaces == {"plan": plan_mount}
     assert any(
-        hint["field"] == "Key" and hint["editable"]
-        for hint in plan._get_ui_hints()["ALL"]
+        hint["field"] == "key" and hint["editable"]
+        for hint in plan._get_ui_hints()["all"]
     )
     resource_before = user.info.server
-    script.Game.ControllerType = "CloudWeb"
+    script.game_settings.controller_type = "CloudWeb"
     await script.commit()
     assert not any(hint["field"] == "server" for hint in user._get_ui_hints()["info"])
-    script.Game.ControllerType = "Win32-Front"
+    script.game_settings.controller_type = "Win32-Front"
     await script.commit()
     assert any(hint["field"] == "server" for hint in user._get_ui_hints()["info"])
     assert user.info.server == resource_before
@@ -198,6 +205,14 @@ async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
     ) as client:
+        controllers = await client.get(
+            f"{prefix}/options/controllers", params={"script_id": str(script_id)}
+        )
+        assert controllers.status_code == 200 and controllers.json()["data"] == []
+        wrong = await client.get(
+            f"{prefix}/options/controllers", params={"script_id": str(user_id)}
+        )
+        assert wrong.status_code == 404
         headers = {
             "X-Plugin-Ui-Provider": NAME,
             "X-Plugin-Ui-Activation": frontend.activation_id,
@@ -206,15 +221,22 @@ async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
         response = await client.get(
             f"{prefix}/editor/script/{script_id}", headers=headers
         )
-        assert response.json() == {"path": None}
+        assert response.status_code in (404, 405)
         assert (
             await client.get(
                 f"{prefix}/editor/script/{script_id}/update", headers=headers
             )
         ).status_code in (404, 405)
+        devices_url = f"{prefix}/editor/devices/{script_id}/{script_id}"
+        assert (await client.get(devices_url, headers=headers)).status_code == 403
+        headers["X-Plugin-Ui-Page"] = "game"
+        assert (await client.get(devices_url, headers=headers)).json()["data"] == []
+        account_devices = f"{devices_url}?user_id={user_id}"
+        assert (await client.get(account_devices, headers=headers)).status_code == 403
         user_url = f"{prefix}/editor/user/{script_id}/{user_id}"
         assert (await client.get(user_url, headers=headers)).status_code == 403
         headers["X-Plugin-Ui-Page"] = "user"
+        assert (await client.get(account_devices, headers=headers)).json()["data"] == []
         context = (await client.get(user_url, headers=headers)).json()
         assert context["quickConfig"] is True
         # 账号还未关联计划，草稿中选中它也应能立即预览当天任务。
@@ -224,7 +246,7 @@ async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
         headers["X-Plugin-Ui-Page"] = "plan"
         plan_url = f"{prefix}/editor/plan/{plan_id}"
         plan_context = (await client.get(plan_url, headers=headers)).json()
-        assert plan_context["mode"] == plan_context["currentSlot"] == "ALL"
+        assert plan_context["mode"] == "ALL" and plan_context["currentSlot"] == "all"
         assert plan_context["inventoryDefaults"] == context["inventoryDefaults"]
         assert (await client.get(f"{plan_url}/options", headers=headers)).json()[
             "crisisDrills"
@@ -235,17 +257,17 @@ async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
             json={
                 "planId": str(plan_id),
                 "data": {
-                    "ALL": {
-                        "Key": {
-                            "SanityTaskType": "Essence",
-                            "AutoEssenceMenu": "Random",
+                    "all": {
+                        "key": {
+                            "sanity_task_type": "Essence",
+                            "auto_essence_menu": "Random",
                         }
                     }
                 },
             },
         )
         assert response.status_code == response.json()["code"] == 200, response.text
-        assert plan.ALL.Key.SanityTaskType == "Essence"
+        assert plan.all.key.sanity_task_type == "Essence"
         headers["X-Plugin-Ui-Activation"] = "stale"
         assert (await client.get(plan_url, headers=headers)).status_code == 409
         reply = await client.post(
@@ -264,7 +286,7 @@ async def test_plan_options_merge_routes_and_inventory(monkeypatch, tmp_path):
     scripts = {}
     for name in ("a", "b"):
         scripts[name] = Mock(
-            spec=panel_api.MaaEndConfig, Info=Mock(Path=tmp_path / name)
+            spec=panel_api.MaaEndConfig, info=Mock(path=tmp_path / name)
         )
     monkeypatch.setattr(panel_api.Config, "ScriptConfig", scripts)
 
@@ -346,7 +368,7 @@ def test_wheel_contains_ui_and_locales(monkeypatch, tmp_path):
         record = parse_to_plugin_record(
             message_from_bytes(archive.read(metadata)),
             import_name=MODULE,
-            source="installed",
+            marker=PluginMarker(source="installed", path=PACKAGE, plugin_id=NAME),
         )
         assert record is not None and record.info.plugin_name == NAME
         required = {

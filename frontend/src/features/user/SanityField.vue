@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import EssenceWeaponPicker from './EssenceWeaponPicker.vue'
-import ConfigField from '../script/ConfigField.vue'
+import ConfigField from './ConfigField.vue'
 import type { ConfigValue } from '../../shared/fields'
 import {
   choices,

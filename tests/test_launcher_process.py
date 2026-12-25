@@ -57,7 +57,7 @@ async def test_bound_client_uses_only_device(tmp_path, monkeypatch):
         device=device,
         _native_launch=AsyncMock(),
         script_config=SimpleNamespace(
-            Game=SimpleNamespace(ControllerType="Win32-Front", WaitTime=60)
+            game_settings=SimpleNamespace(controller_type="Win32-Front", wait_time=60)
         ),
     )
     monkeypatch.setattr(auto_proxy, "_pc_client", lambda path: "target")

@@ -6,7 +6,7 @@
  * 调用方给的默认值，避免把 `undefined` 直接塞进 `a-input-number` / `a-select`
  * 造成空控件。
  *
- * 字段名的联合类型与写路径配对见 `contracts.ts`。
+ * 任务名与 PI 选项名保持原样，写入配置时只转换一层字段名。
  */
 import type {
   PluginPanelChange,
@@ -17,6 +17,17 @@ import type {
 
 export type ConfigValue = PluginPanelValue | ConfigValue[] | { [key: string]: ConfigValue }
 type ConfigChange = Omit<PluginPanelChange, 'value'> & { value: ConfigValue }
+
+export const configField = (name: string) =>
+  name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase()
+
+/** 仅在连接 MaaEnd 任务控件时转换键，库存物品、路线和任务名等值原样传递。 */
+export function taskOptions<T>(values?: Record<string, T>): Record<string, T> {
+  return Object.fromEntries(Object.entries(values ?? {}).map(([field, value]) => [
+    field === 'sanity_strategy' ? field : field.replace(/(^|_)([a-z])/g, (_, _prefix, char) => char.toUpperCase()),
+    value,
+  ]))
+}
 
 export function panelChanges(changes: ConfigChange[]): PluginPanelChange[] {
   // 宿主接受 JSON 配置值。CUT SDK 的公开类型暂时只声明标量。

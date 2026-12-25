@@ -6,12 +6,13 @@ from typing import Annotated
 from uuid import UUID
 
 from auto_mas_core import Config, Plugin
+from auto_mas_core.host.models_schema import ComboBoxOut
 from auto_mas_core.host.utils import MAAEND_INVENTORY_TARGET_DEFAULTS, UTC4
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from .api import MaaEndOptionsOut
 from .config import MaaEndConfig, MaaEndPlanConfig, MaaEndUserConfig
-from .resource_loader import get_loaded_maaend_options
+from .resource_loader import MaaEndResourceLoader, get_loaded_maaend_options
 
 PLUGIN_ID = "maaend_adapter"
 router = APIRouter()
@@ -23,7 +24,11 @@ def _authorize(request: Request, entry, page: str) -> None:
         or request.headers.get("x-plugin-ui-page") != page
     ):
         raise HTTPException(403, "面板与配置类型不匹配")
-    mount = Plugin.resolve_frontend_surfaces(entry).get(page)
+    mount = (
+        Plugin.frontend_block_pages(entry)
+        if page in ("user", "game")
+        else Plugin.resolve_frontend_surfaces(entry)
+    ).get(page)
     if mount is None or mount.activationId != request.headers.get(
         "x-plugin-ui-activation"
     ):
@@ -34,12 +39,6 @@ def _script(script_id: UUID) -> MaaEndConfig:
     script = Config.ScriptConfig.get(script_id)
     if not isinstance(script, MaaEndConfig):
         raise HTTPException(404, "找不到 MaaEnd 托管")
-    return script
-
-
-async def _script_panel(request: Request, script_id: UUID) -> MaaEndConfig:
-    script = _script(script_id)
-    _authorize(request, script, "script")
     return script
 
 
@@ -61,22 +60,61 @@ async def _plan_panel(request: Request, plan_id: UUID) -> MaaEndPlanConfig:
     return plan
 
 
-ScriptPanel = Annotated[MaaEndConfig, Depends(_script_panel)]
 UserPanel = Annotated[MaaEndUserConfig, Depends(_user_panel)]
 PlanPanel = Annotated[MaaEndPlanConfig, Depends(_plan_panel)]
 
 
-@router.get("/editor/script/{script_id}")
-async def script_context(script: ScriptPanel):
-    return {"path": script.Info.Path}
+@router.get("/editor/devices/{script_id}/{game_id}")
+async def device_options(
+    request: Request, script_id: UUID, game_id: UUID, user_id: UUID | None = None
+) -> ComboBoxOut:
+    """只提供本托管或账号可选目标的实例，保留宿主绑定的原始 UUID。"""
+    from .config.binding import allowed
+
+    script = _script(script_id)
+    if user_id is None:
+        _authorize(request, script, "game")
+    else:
+        await _user_panel(request, script_id, user_id)
+    if not allowed(script, game_id, account=user_id is not None):
+        return ComboBoxOut(data=[])
+    game = Config.GameConfig[game_id]
+    return ComboBoxOut.model_validate(
+        {
+            "data": [
+                {"label": entry.info.name, "value": str(uid)}
+                for uid, entry in game.devices.items()
+            ]
+        }
+    )
+
+
+@router.get("/options/controllers")
+async def controller_options(script_id: UUID, locale: str = "zh-CN") -> ComboBoxOut:
+    """声明式选项查询只能读取对应托管已保存的安装目录。"""
+    path = _script(script_id).info.path
+    if not path:
+        return ComboBoxOut(data=[])
+
+    def read_controllers():
+        return MaaEndResourceLoader.get_loaded(path).controller_options(locale)
+
+    try:
+        return ComboBoxOut.model_validate(
+            {"data": await asyncio.to_thread(read_controllers)}
+        )
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise HTTPException(
+            422, "无法读取 MaaEnd 控制器，请检查安装目录和资源文件"
+        ) from error
 
 
 @router.get("/editor/user/{script_id}/{user_id}")
 async def user_context(script_id: UUID, user: UserPanel):
     script = _script(script_id)
     return {
-        "path": script.Info.Path,
-        "controller": script.Game.ControllerType,
+        "path": script.info.path,
+        "controller": script.game_settings.controller_type,
         "base": user.info.mode,
         "quickConfig": user.info.if_quick_config,
         "sanityStrategy": user.info.sanity_strategy,
@@ -85,7 +123,7 @@ async def user_context(script_id: UUID, user: UserPanel):
         "inventoryDefaults": MAAEND_INVENTORY_TARGET_DEFAULTS,
         # 草稿切换计划时不回写账号，只预取各 MaaEnd 计划当天的任务供面板预览。
         "plans": {
-            str(uid): {"name": plan.Info.Name, "key": plan.get_current_key()}
+            str(uid): {"name": plan.info.name, "key": plan.get_current_key()}
             for uid, plan in Config.PlanConfig.items()
             if isinstance(plan, MaaEndPlanConfig)
         },
@@ -95,8 +133,8 @@ async def user_context(script_id: UUID, user: UserPanel):
 @router.get("/editor/plan/{plan_id}")
 async def plan_context(plan: PlanPanel):
     return {
-        "mode": plan.Info.Mode,
-        "rotateDays": plan.Info.RotateDays,
+        "mode": plan.info.mode,
+        "rotateDays": plan.info.rotate_days,
         "currentSlot": plan.current_group(datetime.now(tz=UTC4)),
         "inventoryDefaults": MAAEND_INVENTORY_TARGET_DEFAULTS,
     }
@@ -105,9 +143,9 @@ async def plan_context(plan: PlanPanel):
 @router.get("/editor/plan/{plan_id}/options")
 async def plan_options(_plan: PlanPanel) -> MaaEndOptionsOut:
     paths = dict.fromkeys(
-        script.Info.Path
+        script.info.path
         for script in Config.ScriptConfig.values()
-        if isinstance(script, MaaEndConfig) and script.Info.Path is not None
+        if isinstance(script, MaaEndConfig) and script.info.path is not None
     )
     resources = await asyncio.gather(
         *(asyncio.to_thread(get_loaded_maaend_options, path) for path in paths),
