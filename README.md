@@ -62,7 +62,7 @@ MAS 负责启动与关闭游戏。新托管默认在切换账号时重启游戏�
 ## 安装
 
 请在已迁移 MaaEnd 的 AUTO-MAS 中通过插件中心安装 `auto-mas-maaend-adapter`。
-插件 ID 为 `maaend_adapter`，本轮面向 `auto-mas-core==5.10.0b2.dev6`。只依赖公共解析库 `auto-mas-maafw-interface` 0.5.x，由 MXU 运行计划。
+插件 ID 为 `maaend_adapter`，本轮面向 `auto-mas-core==5.10.0b2.dev6`。只依赖公共解析库 `auto-mas-maafw-interface==0.5.1`，由 MXU 运行计划。
 
 ### 恢复接管前的配置
 
