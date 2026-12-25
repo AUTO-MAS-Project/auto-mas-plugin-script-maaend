@@ -152,6 +152,8 @@ def build_update_failure_payload(
         f"已完成用户数：{message['completed_count']}，"
         f"未完成用户数：{message['uncompleted_count']}"
     )
+    if unchecked := message.get("unchecked_count", 0):
+        counts += f"，未复核用户数：{unchecked}"
     text = (
         f"开始时间: {message['start_time']}\n"
         f"结束时间: {message['end_time']}\n"

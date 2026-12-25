@@ -130,6 +130,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         self._proxy_tasks: dict = {}
         # 仅供本轮报告计数：因安装失败未执行的账号与普通禁用/维护跳过不同。
         self._update_blocked_users: set[UUID] = set()
+        self._update_unchecked_users: set[UUID] = set()
 
     @staticmethod
     async def check_prefetch(config) -> list:
@@ -304,12 +305,33 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
                     blocked = True
                     continue
                 if blocked and user.info.status == "等待":
-                    await self.record_user_state(
-                        user,
-                        status="跳过",
-                        reason="前一账号更新失败，安装状态未确认，本轮未执行",
-                    )
-                    self._update_blocked_users.add(user.uid)
+                    entry = self.resolve_user(user)
+                    if entry is None and self.account_scope is not None:
+                        # 远程账号的配置只在租约内可见；已停止派发，无需再等待账号租约。
+                        await self.record_user_state(
+                            user,
+                            status="跳过",
+                            reason=(
+                                "前一账号更新失败，安装状态未确认，本轮停止派发；"
+                                "账号启用状态及剩余天数未复核"
+                            ),
+                        )
+                        self._update_unchecked_users.add(user.uid)
+                    elif entry is None:
+                        await self.record_user_state(
+                            user, status="异常", reason="用户配置已删除或替换"
+                        )
+                    elif not self.can_run_user(entry):
+                        await self.record_user_state(
+                            user, status="跳过", reason="用户已禁用或剩余天数为零"
+                        )
+                    else:
+                        await self.record_user_state(
+                            user,
+                            status="跳过",
+                            reason="前一账号更新失败，安装状态未确认，本轮未执行",
+                        )
+                        self._update_blocked_users.add(user.uid)
             raise
 
     @property
@@ -850,6 +872,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             )
             for user in users
         )
+        unchecked = len(self._update_unchecked_users)
         error_count = sum(user.info.status == "异常" for user in users)
 
         title = (
@@ -861,6 +884,8 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             has_uncompleted=uncompleted > 0 or bool(update_failures)
         )
         # 报告正文整块镜像进调度台，没配推送的用户也能看到账号结果
+        if unchecked:
+            user_result_text = f"未复核用户数：{unchecked}（未纳入完成和未完成统计）\n{user_result_text}"
         if user_result_text:
             await self.script_info.set_log(
                 f"{self.script_info.current.log}\n{user_result_text}"
@@ -886,6 +911,8 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             "uncompleted_count": uncompleted,
             "result": user_result_text,
         }
+        if unchecked:
+            report["unchecked_count"] = unchecked
         if error_images:
             report["screenshots"] = screenshot_entries(
                 [(image.alt, image) for image in error_images]
@@ -894,9 +921,9 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         try:
             if self.all_users_maintenance_skipped:
                 await self.notify_maintenance()
-            elif update_failures and not uncompleted:
-                # 游戏任务确实都完成，但安装失败。普通任务报告的失败推送门槛
-                # 依赖未完成数，改用现有失败通知目标，避免虚增未完成账号或漏报。
+            elif update_failures and (not uncompleted or unchecked):
+                # 安装失败独立于游戏任务完成数；未复核账号另列，避免混入未完成统计。
+                # 用已有失败通知目标，保留真实更新失败结论及三类计数。
                 targets = Notify.failure_targets()
                 if targets:
                     await Notify.dispatch_task_notification(

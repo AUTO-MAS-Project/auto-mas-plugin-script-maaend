@@ -885,6 +885,14 @@ async def test_update_progress_queue_finishes_and_keeps_terminal_result(
     ("case", "policy"),
     [
         ("full_with_later", "仅失败时"),
+        ("tail_local", "仅失败时"),
+        ("tail_remote", "仅失败时"),
+        ("tail_remote_busy", "仅失败时"),
+        ("tail_remote", "任何时刻"),
+        ("tail_remote", "不推送"),
+        ("tail_remote_partial", "仅失败时"),
+        ("tail_local_busy", "仅失败时"),
+        ("tail_local_missing", "仅失败时"),
         ("full_single", "仅失败时"),
         ("full_single", "任何时刻"),
         ("full_single", "不推送"),
@@ -899,7 +907,12 @@ async def test_update_failure_reports_account_tasks_and_blocked_accounts(
 ):
     from app.core import Config
     from app.core.notify.content import render_for_target
-    from app.execution_session.rpc_bridge import pack_payload, unpack_payload
+    from app.execution_session import mirror
+    from app.execution_session.remote_runner import (
+        RemoteL3Runner,
+        project_worker_script,
+    )
+    from app.execution_session.rpc_bridge import Accounts, pack_payload, unpack_payload
     from app.models.config.queue import Webhook
     from app.models.config.setting import GlobalConfig
     from app.models.notification.channel import DispatchResult
@@ -907,6 +920,9 @@ async def test_update_failure_reports_account_tasks_and_blocked_accounts(
     from auto_mas_maaend_adapter import update_takeover
 
     root = installation
+    tail = case.startswith("tail_")
+    remote = case.startswith("tail_remote")
+    partial = case in {"partial_failure", "tail_remote_partial"}
     setting = GlobalConfig.build(
         payload={
             "Notify": {
@@ -938,11 +954,60 @@ async def test_update_failure_reports_account_tasks_and_blocked_accounts(
             active,
         ]
         if case == "full_with_later"
+        else [
+            active,
+            active,
+            {"Info": {"Status": False, "RemainedDay": 2, "IfQuickConfig": False}},
+            {"Info": {"RemainedDay": 0, "IfQuickConfig": False}},
+        ]
+        if tail
         else [active, active]
         if case == "update_cancel"
         else [active]
     )
-    runner = await _build_task(root, accounts)
+    main = runner = await _build_task(root, accounts)
+    requested = []
+    host = None
+    if tail:
+        # This configured account is not selected in the runtime tree.
+        unselected = main.script_config.users.add(
+            MaaEndUserConfig, payload={"Info": {"Name": "unselected", "RemainedDay": 2}}
+        )
+        await main.script_config.users.commit()
+    if remote:
+        # Exercise real dev6 account leases/serialization over a loopback,
+        # just as the actual Windows worker does. Only game and transport
+        # effects are replaced, not host account resolution.
+        child_config = MaaEndConfig.build(
+            uid=main.script_config.uid,
+            payload=project_worker_script(main.script_config),
+        )
+        await child_config.activate()
+        child_task, child_script = await mirror.restore(
+            mirror.snapshot(main.script_info)
+        )
+        assert not child_config.users
+        runner = expander.MaaEndExpander(child_script, child_config, device=main.device)
+        runner.history = TaskHistorySession(child_task)
+        host = RemoteL3Runner(main.script_info, main.script_config)
+        monkeypatch.setattr(expander.Notify, "user_statistic_targets", lambda _: ())
+
+        async def call(method, **data):
+            if method == "try_user":
+                requested.append(data["uid"])
+            assert method not in {"try_group", "acquire_user_game"}
+            result = await host.dispatch(method, data)
+            assert len(host._held) <= 1
+            return result
+
+        account = Accounts(
+            SimpleNamespace(call=call, statistics=set()),
+            MaaEndUserConfig,
+            None,
+            script_entry=child_config,
+        )
+        runner.account_scope = account.open
+        runner.account_game_scope = account.game
     _write_queue(root, runner, ("AutoEssence",))
 
     sent, reports = [], []
@@ -999,7 +1064,7 @@ async def test_update_failure_reports_account_tasks_and_blocked_accounts(
         manager.kill.side_effect = stop_process
         for task in runtime.launches[-1]:
             name = task["taskName"]
-            status = "失败" if case == "partial_failure" else "完成"
+            status = "失败" if partial else "完成"
             process.stdout.feed_data(
                 f"任务开始: {name}\n任务{status}: {name}\n".encode()
             )
@@ -1028,14 +1093,106 @@ async def test_update_failure_reports_account_tasks_and_blocked_accounts(
         finally:
             await asyncio.wait_for(runner.stop(), timeout=5)
     else:
-        await asyncio.wait_for(runner.run(), timeout=10)
+        locked_entry = None
+        ticket = None
+        if case in {"tail_local_busy", "tail_remote_busy"}:
+            locked_entry = main.script_config.users[
+                main.script_info.user_list[1].info.user_id
+            ]
+            ticket = await locked_entry.try_lock_x(cascade=True)
+            assert ticket is not None
+            if host is not None:
+                assert (
+                    await host.dispatch(
+                        "try_user", {"uid": str(main.script_info.user_list[1].uid)}
+                    )
+                    == "busy"
+                )
+        if case == "tail_local_missing":
+            removed = main.script_info.user_list[-1].info.user_id
+            # Delete the selected row's bound configuration after task creation.
+            # Use the collection's existing removal path, not a mocked resolve_user.
+            main.script_config.users.remove(removed)
+            await main.script_config.users.commit()
+        try:
+            await asyncio.wait_for(runner.run(), timeout=10)
+        finally:
+            if ticket is not None:
+                await locked_entry.unlock(ticket)
 
     assert len(runtime.launches) == 1
     users = runner.script_info.user_list
     first_index = 1 if case == "full_with_later" else 0
     first = users[first_index]
-    config = list(runner.script_config.users.values())[first_index]
+    config = list(main.script_config.users.values())[first_index]
     history = [call.args[0] for call in History.record.await_args_list]
+    if tail:
+        assert runner.script_info.status == "异常" and runner.error is not None
+        assert first.status == "异常"
+        assert config.data.proxy_times == 0
+        assert config.data.last_proxy_status == "失败"
+        assert config.info.remained_day == 2
+        assert ("游戏任务已完成" in first.result) == (not partial)
+        assert "MXU 日志报告安装失败" in first.result
+        for user_item in users[1:]:
+            assert user_item.status == (
+                "异常"
+                if case == "tail_local_missing" and user_item is users[-1]
+                else "跳过"
+            )
+        if remote:
+            for user_item in users[1:]:
+                assert "本轮停止派发" in user_item.result
+                assert "未复核" in user_item.result
+                assert "用户已禁用或剩余天数为零" not in user_item.result
+            assert not reports
+            assert len(sent) == int(policy != "不推送")
+            assert "未复核用户数：3" in runner.script_info.current.log
+            if sent:
+                payload = unpack_payload(pack_payload(sent[0][0]))
+                counts = f"已完成用户数：{int(not partial)}，未完成用户数：{int(partial)}，未复核用户数：3"
+                assert payload.summary.text == counts
+                assert counts in payload.text
+                assert "更新失败" in payload.title
+                assert "MXU 日志报告安装失败" in payload.text
+                assert "本轮停止派发" in payload.html
+                assert "未复核用户数：3" in payload.html
+                targets = sent[0][1]
+                channel_targets = [target for _, target in targets[0].channels]
+                for target in channel_targets:
+                    rendered = render_for_target(
+                        payload,
+                        target.capabilities,
+                        summary_policy=target.summary_policy,
+                        use_summary_title=target.use_summary_title,
+                    )
+                    assert "更新失败" in rendered.title
+                    assert "未复核用户数：3" in rendered.content
+            assert requested == [str(first.uid)]
+            assert (
+                not host._held
+                and not host.games.tickets
+                and not runner.script_config.users
+            )
+        else:
+            assert "安装状态未确认" in users[1].result
+            assert "用户已禁用或剩余天数为零" in users[2].result
+            assert "安装状态未确认" not in users[2].result
+            if case == "tail_local_missing":
+                assert "用户配置已删除或替换" in users[3].result
+            else:
+                assert "用户已禁用或剩余天数为零" in users[3].result
+            assert "安装状态未确认" not in users[3].result
+            assert (reports[0].completed_count, reports[0].uncompleted_count) == (
+                1,
+                2 if case == "tail_local_missing" else 1,
+            )
+            assert "未复核用户数" not in reports[0].result
+            assert len(sent) == 1
+            assert "unselected" not in reports[0].result
+        assert "unselected" not in runner.script_info.result
+        assert not main.script_config.users[unselected].is_locked
+        return
     if case in ("full_single", "full_with_later"):
         # Account game result is complete in reports, but full workflow and
         # scheduling counters keep their original failure/rollback semantics.
