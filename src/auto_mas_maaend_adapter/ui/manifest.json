@@ -3,16 +3,30 @@
   "pages": {
     "game": {
       "web": {
-        "entry": "game.js",
         "panelApi": 2,
-        "styles": ["game.css"]
+        "styles": ["game.css"],
+        "components": {
+          "maaend_adapter:game": { "kind": "block", "entry": "game.js" }
+        },
+        "blueprint": [
+          { "use": "declarative-group", "props": { "groups": ["info", "action"] } },
+          { "use": "maaend_adapter:game" },
+          { "use": "declarative-group", "props": { "groups": ["execution_session", "run", "program_update"] } }
+        ]
       }
     },
     "user": {
       "web": {
-        "entry": "user.js",
         "panelApi": 2,
-        "styles": ["user.css"]
+        "styles": ["user.css"],
+        "components": {
+          "maaend_adapter:user": { "kind": "block", "entry": "user.js" }
+        },
+        "blueprint": [
+          { "use": "maaend_adapter:user" },
+          { "use": "script-hooks" },
+          { "use": "notify" }
+        ]
       }
     },
     "plan": {
@@ -24,6 +38,9 @@
     }
   },
   "bindings": [
+    { "surface": "script", "scriptType": "MaaEnd", "page": "game" },
+    { "surface": "setup", "scriptType": "MaaEnd", "page": "game" },
+    { "surface": "user", "scriptType": "MaaEnd", "page": "user" },
     { "surface": "plan", "planType": "MaaEndPlanConfig", "page": "plan" }
   ]
 }
