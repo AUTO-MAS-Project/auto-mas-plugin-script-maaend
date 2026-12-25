@@ -62,7 +62,7 @@ MAS 负责启动与关闭游戏。新托管默认在切换账号时重启游戏�
 ## 安装
 
 请在已迁移 MaaEnd 的 AUTO-MAS 中通过插件中心安装 `auto-mas-maaend-adapter`。
-插件 ID 为 `maaend_adapter`，本轮面向 `auto-mas-core==5.10.0b2.dev6`。只依赖公共解析库 `auto-mas-maafw-interface==0.5.0`，由 MXU 运行计划。
+插件 ID 为 `maaend_adapter`，本轮面向 `auto-mas-core==5.10.0b2.dev6`。只依赖公共解析库 `auto-mas-maafw-interface==0.5.1`，由 MXU 运行计划。
 
 ### 恢复接管前的配置
 
@@ -133,7 +133,7 @@ host=/path/to/AUTO-MAS
 adapter="$(pwd)"
 test_dir="$(mktemp -d -t maaend-adapter-tests-XXXXXX)"
 UV_PROJECT_ENVIRONMENT="$test_dir/.venv" uv sync --project "$host" --locked --group dev
-uv pip install --python "$test_dir/.venv/bin/python" "auto-mas-maafw-interface==0.5.0"
+uv pip install --python "$test_dir/.venv/bin/python" "auto-mas-maafw-interface==0.5.1"
 (cd "$test_dir" && AUTO_MAS_HOST_SOURCE="$host" \
   "$test_dir/.venv/bin/python" -m pytest -q "$adapter/tests")
 "$test_dir/.venv/bin/ruff" check src tests
