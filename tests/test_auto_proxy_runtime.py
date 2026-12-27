@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Event
@@ -1571,6 +1572,114 @@ async def test_manual_stop_during_run(
     assert runner.device.control.close.await_count == int(close)
 
 
+@pytest.mark.parametrize(
+    ("channel", "legacy_server", "expected"),
+    [("Bilibili", "官服", "完成"), ("CN", "国际服", "跳过")],
+)
+async def test_first_session_dispatch_checks_mounted_game_maintenance(
+    installation, runtime, monkeypatch, channel, legacy_server, expected
+):
+    from app.core import GameManager
+    from app.task import user_expander
+
+    runner = await _build_task(installation, [{"Info": {"IfQuickConfig": False}}])
+    _write_queue(installation, runner, ("ProtocolSpace",))
+    independent = await _independent_device(installation)
+    game = independent.control.config
+    game.info.channel = channel
+    await game.commit()
+    entry = next(iter(runner.script_config.users.values()))
+    entry.info.server = legacy_server
+    # 分身初始只挂载托管实例，独立账号的引用在申请设备期间由宿主还原。
+    entry.game.game_id = "-"
+    entry.game.device_id = "-"
+    await entry.commit()
+
+    @asynccontextmanager
+    async def mount(user):
+        entry.game.game_id = game.uid
+        entry.game.device_id = independent.device_uid
+        await entry.commit()
+        yield
+
+    runner.account_game_scope = mount
+    acquire = AsyncMock(return_value=(independent.ticket, independent))
+    monkeypatch.setattr(user_expander, "acquire_configured_device", acquire)
+    monkeypatch.setattr(GameManager, "unsubscribe", AsyncMock())
+    monkeypatch.setattr(expander, "push_maintenance_notice", AsyncMock())
+    now = datetime.now().astimezone()
+    window = MaintenanceWindow(now - timedelta(hours=1), now + timedelta(hours=1))
+    lookup = AsyncMock(return_value=window)
+    monkeypatch.setattr(expander.GameMaintenance, "get_active", lookup)
+    await asyncio.wait_for(runner.run(), timeout=8)
+    assert [user.status for user in runner.script_info.user_list] == [expected]
+    acquire.assert_awaited_once()
+    assert lookup.await_count == int(channel == "CN")
+
+
+async def test_session_rechecks_maintenance_after_reacquiring_independent_game(
+    installation, runtime, monkeypatch
+):
+    from app.core import GameManager
+    from app.task import user_expander
+
+    runner = await _build_task(installation, [{"Info": {"IfQuickConfig": False}}] * 3)
+    _write_queue(installation, runner, ("ProtocolSpace",))
+    runner._test_game.info.channel = "Bilibili"
+    await runner._test_game.commit()
+    independent = await _independent_device(installation)
+    game = independent.control.config
+    first, _, last = runner.script_config.users.values()
+    first.game.game_id = "-"
+    first.game.device_id = "-"
+    await first.commit()
+    last.game.game_id = game.uid
+    last.game.device_id = independent.device_uid
+    await last.commit()
+    # 实例仍在分身配置里。中间账号归还独立设备后，只有再申请才有权确认其类型。
+    leased = False
+
+    def game_type(entry):
+        if entry is game and not leased:
+            return None
+        return "hypergryph_launcher"
+
+    @asynccontextmanager
+    async def mount(user):
+        nonlocal leased
+        leased = True
+        if user.info.user_id == str(first.uid):
+            first.game.game_id = game.uid
+            first.game.device_id = independent.device_uid
+            await first.commit()
+        try:
+            yield
+        finally:
+            leased = False
+
+    runner.account_game_scope = mount
+    monkeypatch.setattr(GameManager, "game_type_key", game_type)
+    monkeypatch.setattr(
+        user_expander,
+        "acquire_configured_device",
+        AsyncMock(return_value=(independent.ticket, independent)),
+    )
+    monkeypatch.setattr(GameManager, "unsubscribe", AsyncMock())
+    monkeypatch.setattr(expander, "push_maintenance_notice", AsyncMock())
+    now = datetime.now().astimezone()
+    window = MaintenanceWindow(now - timedelta(hours=1), now + timedelta(hours=1))
+    monkeypatch.setattr(
+        expander.GameMaintenance, "get_active", AsyncMock(return_value=window)
+    )
+    await asyncio.wait_for(runner.run(), timeout=8)
+    assert [user.status for user in runner.script_info.user_list] == [
+        "跳过",
+        "完成",
+        "跳过",
+    ]
+    assert len(runtime.launches) == 1
+
+
 @pytest.mark.parametrize("skip_middle", [False, True])
 async def test_direct_independent_device_then_parent(
     installation, runtime, monkeypatch, skip_middle
@@ -1584,6 +1693,8 @@ async def test_direct_independent_device_then_parent(
     await runner.script_config.commit()
     _write_queue(installation, runner, ("ProtocolSpace",))
     independent = await _independent_device(installation)
+    independent.control.config.info.channel = "Bilibili"
+    await independent.control.config.commit()
     for index, entry in enumerate(runner.script_config.users.values()):
         if index in (0, 2):
             entry.game.game_id = independent.control.config.uid
@@ -1591,6 +1702,11 @@ async def test_direct_independent_device_then_parent(
         if index == 1 and skip_middle:
             entry.game.game_id = "-"
         await entry.commit()
+        # 旧账号都保留默认的“官服”，绑定 B 服实例的账号不受官服维护影响。
+        if index in (0, 2):
+            assert runner.maintenance_game(entry) is None
+        elif entry.game.game_id == "@parent":
+            assert runner.maintenance_game(entry) == "endfield"
     events = []
     independent.control.close.side_effect = lambda *a, **k: events.append("close")
     runner.device.control.close.side_effect = lambda *a, **k: events.append("parent")

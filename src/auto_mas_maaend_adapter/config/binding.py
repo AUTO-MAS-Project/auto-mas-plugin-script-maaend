@@ -7,6 +7,7 @@ from maafw_interface.host.device_state import bound_game
 from pydantic import ValidationInfo, field_validator
 
 PC = "Win32-Front"
+PC_CHANNELS = {"CN", "Bilibili", "Global", "TapTap", "Steam", "Epic"}
 ANDROID = {"ADB", "CloudADB"}
 
 
@@ -17,7 +18,7 @@ def compatible(controller, game):
         return (
             GameManager.game_type_key(game) == "hypergryph_launcher"
             and game.info.type == "client"
-            and game.info.channel == "CN"
+            and game.info.channel in PC_CHANNELS
         )
     return (
         controller in ANDROID
@@ -34,8 +35,6 @@ def validate_device(script, account, device):
     controller = script.game_settings.controller_type
     if not compatible(controller, entry):
         raise ValueError("所选设备与 MaaEnd 控制器不匹配")
-    if controller == PC and account.info.server not in ("CN", "官服"):
-        raise ValueError("鹰角启动器设备仅支持国服官服")
 
 
 def allowed(script, value, *, account=False):

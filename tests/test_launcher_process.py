@@ -1,5 +1,6 @@
 """原生启动交给安装的 PI，绑定时只应有一个启动方。"""
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -41,6 +42,168 @@ def test_no_guessing(controller, value, installed_pi):
     assert not switch_options("", controller, Path())
 
 
+CHANNELS = ("CN", "Bilibili", "Global", "TapTap", "Steam", "Epic")
+
+
+@pytest.fixture
+def pc_worker(tmp_path, monkeypatch):
+    """只替代桌面进程边界，使用 MaaFW 的实际选项解析、参数序列化。"""
+    from auto_mas_maaend_adapter.config.binding import GameManager
+
+    monkeypatch.setattr(
+        GameManager, "game_type_key", lambda game: "hypergryph_launcher"
+    )
+    (tmp_path / "agent").mkdir()
+    (tmp_path / "agent/go-service.exe").touch()
+    interface = MaaFWInterface(
+        interface_version=2,
+        name="MaaEnd",
+        controller=[{"name": "Win32-Front", "type": "Win32", "win32": {}}],
+        resource=[{"name": "Resources", "path": ["resource"]}],
+        pretask=[
+            {
+                "name": "LaunchGamePC",
+                "controller": ["Win32-Front"],
+                "exec": "agent/go-service.exe",
+                "args": ["--pretask", "LaunchGamePC"],
+                "option": [
+                    "LaunchGamePCRegion",
+                    "LaunchGamePCLauncherPath",
+                    "LaunchGamePCGameSetting",
+                ],
+            }
+        ],
+        option={
+            "LaunchGamePCRegion": {
+                "type": "select",
+                "cases": [{"name": name} for name in CHANNELS],
+                "default_case": "CN",
+            },
+            "LaunchGamePCLauncherPath": {
+                "type": "select",
+                "cases": [
+                    {"name": "Auto"},
+                    {"name": "Manual", "option": ["LaunchGamePCLauncherExe"]},
+                ],
+                "default_case": "Auto",
+            },
+            "LaunchGamePCLauncherExe": {
+                "type": "input",
+                "inputs": [{"name": "LauncherExe", "default": ""}],
+            },
+            "LaunchGamePCGameSetting": {
+                "type": "switch",
+                "cases": [{"name": "Yes"}, {"name": "No"}],
+            },
+        },
+    )
+    monkeypatch.setattr(auto_proxy, "load_interface_model", lambda root: interface)
+    manager = SimpleNamespace(
+        open_process=AsyncMock(),
+        kill=AsyncMock(),
+        launched_process=SimpleNamespace(
+            returncode=0, communicate=AsyncMock(return_value=(b"", None))
+        ),
+    )
+    monkeypatch.setattr(auto_proxy, "ProcessManager", lambda: manager)
+    monkeypatch.setattr(auto_proxy, "_pc_client", lambda path: "target")
+    monkeypatch.setattr(auto_proxy, "wait_process_window_ready", AsyncMock())
+    game = SimpleNamespace(
+        uid="game",
+        info=SimpleNamespace(
+            type="client",
+            channel="Bilibili",
+            path=tmp_path / "Endfield.exe",
+            launcher_path=tmp_path / "终末地 Launcher" / "Launcher.exe",
+        ),
+    )
+
+    async def open_with_launcher(uid, *, ticket, prepare):
+        assert uid == "client" and ticket is device.ticket
+        launch = prepare(game.info.channel, game.info.launcher_path)
+        await launch()
+
+    device = SimpleNamespace(
+        device_uid="client",
+        ticket=object(),
+        open=AsyncMock(),
+        control=SimpleNamespace(config=game, open_with_launcher=open_with_launcher),
+    )
+    worker = SimpleNamespace(
+        device=device,
+        maaend_root_path=tmp_path,
+        script_config=SimpleNamespace(
+            game_settings=SimpleNamespace(controller_type="Win32-Front", wait_time=60),
+            game=SimpleNamespace(
+                game_id="game", device_id="client", unavailable_reason=""
+            ),
+            run=SimpleNamespace(hard_time_limit=30),
+        ),
+    )
+    worker._prepare_pc_launch = auto_proxy.AutoProxyTask._prepare_pc_launch.__get__(
+        worker
+    )
+    return worker, interface, manager
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+async def test_pc_launch_uses_bound_game_channel(pc_worker, channel):
+    from auto_mas_maaend_adapter.config.binding import validate_device
+
+    worker, _, manager = pc_worker
+    device = worker.device
+    info = device.control.config.info
+    info.channel = channel
+    if channel == "Steam":
+        info.launcher_path = None
+    account = SimpleNamespace(
+        info=SimpleNamespace(server="官服"),
+        game=SimpleNamespace(game_id="@parent", unavailable_reason=""),
+    )
+    validate_device(worker.script_config, account, device)
+    account.game = worker.script_config.game
+    validate_device(worker.script_config, account, device)
+    assert await auto_proxy.AutoProxyTask._start_game(worker) == "target"
+    device.open.assert_not_awaited()
+    manager.kill.assert_awaited_once()
+    run = manager.open_process
+    run.assert_awaited_once()
+    assert run.await_args.kwargs["owned"] is False
+    assert run.await_args.kwargs["breakaway"] is True
+    assert run.await_args.args[1:3] == ("--pretask", "LaunchGamePC")
+    options = json.loads(run.await_args.args[-1])
+    assert options["LaunchGamePCRegion"] == channel
+    assert options["LaunchGamePCGameSetting"] == "No"
+    if channel in {"CN", "Global", "Bilibili"}:
+        assert options["LaunchGamePCLauncherPath"] == "Manual"
+        assert options["LaunchGamePCLauncherExe"] == {
+            "LauncherExe": str(info.launcher_path)
+        }
+    else:
+        assert "LaunchGamePCLauncherExe" not in options
+
+
+async def test_unsupported_channel_never_defaults_to_cn(pc_worker):
+    worker, interface, manager = pc_worker
+    interface.option["LaunchGamePCRegion"].cases = interface.option[
+        "LaunchGamePCRegion"
+    ].cases[:1]
+    with pytest.raises(RuntimeError, match="Bilibili"):
+        await auto_proxy.AutoProxyTask._start_game(worker)
+    manager.open_process.assert_not_awaited()
+    worker.device.open.assert_not_awaited()
+
+
+async def test_failed_pretask_never_starts_second_launcher(pc_worker):
+    worker, _, manager = pc_worker
+    manager.launched_process.returncode = 1
+    with pytest.raises(RuntimeError, match="Bilibili"):
+        await auto_proxy.AutoProxyTask._start_game(worker)
+    manager.open_process.assert_awaited_once()
+    manager.kill.assert_awaited_once()
+    worker.device.open.assert_not_awaited()
+
+
 async def test_bound_client_uses_only_device(tmp_path, monkeypatch):
     from auto_mas_maaend_adapter.config.binding import GameManager
 
@@ -65,6 +228,10 @@ async def test_bound_client_uses_only_device(tmp_path, monkeypatch):
     await auto_proxy.AutoProxyTask._start_game(worker)
     device.open.assert_awaited_once_with()
     worker._native_launch.assert_not_awaited()
+    game.info.channel = "Bilibili"
+    with pytest.raises(ValueError, match="更新鹰角启动器插件"):
+        await auto_proxy.AutoProxyTask._start_game(worker)
+    game.info.channel = "CN"
     monkeypatch.setattr(GameManager, "game_type_key", lambda game: "win_process")
     with pytest.raises(ValueError):
         await auto_proxy.AutoProxyTask._start_game(worker)

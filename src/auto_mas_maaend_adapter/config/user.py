@@ -69,7 +69,7 @@ from pydantic import Field, PrivateAttr, model_validator
 from pydantic.alias_generators import to_snake
 
 from ..resource_loader import CLOUD_WEB_CONTROLLER
-from .binding import AccountTarget
+from .binding import PC, AccountTarget
 from .plan import MaaEndPlanConfig
 
 _LEGACY_SANITY_TASK_TYPES = (
@@ -529,10 +529,9 @@ class MaaEndUserConfig(UserEntry):
 
         collection = self.parent
         script = collection.parent if collection is not None else None
-        if (
-            isinstance(script, MaaEndConfig)
-            and script.game_settings.controller_type == CLOUD_WEB_CONTROLLER
-        ):
+        if isinstance(
+            script, MaaEndConfig
+        ) and script.game_settings.controller_type in (PC, CLOUD_WEB_CONTROLLER):
             return UiVisibility.HIDE
         return UiVisibility.SHOW
 

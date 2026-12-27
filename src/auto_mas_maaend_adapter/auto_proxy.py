@@ -22,7 +22,7 @@ import re
 import tempfile
 import uuid
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 from time import monotonic, time, time_ns
@@ -76,6 +76,7 @@ from auto_mas_core.host.utils import process as _host_process
 from maafw_interface.host.device_config import find_controller, match_controller_windows
 from maafw_interface.host.host_client import device_adb
 from maafw_interface.interface import load_interface_model
+from maafw_interface.interface.task_config import normalize_task_options_by_task
 from maafw_interface.runner.run_plan import (
     build_pretask_plans,
     select_resource,
@@ -700,6 +701,80 @@ class AutoProxyTask(AutoProxyWorker):
             - _CLOUD_WEB_UNMANAGED_TASKS
         )
 
+    def _prepare_pc_launch(
+        self, channel: str, launcher_path: Path | None
+    ) -> Callable[[], Awaitable[None]]:
+        """按设备确认的渠道构建原生预任务，待设备完成窗口核验后再执行。"""
+        root = self.maaend_root_path
+        assert root is not None
+        interface = load_interface_model(root)
+        controller = find_controller(
+            interface, self.script_config.game_settings.controller_type
+        )
+        resource = select_resource(interface, None, controller)
+        task = _MAAEND_LAUNCH_GAME_PRETASK
+        # 显示设置由游戏设备在本轮结束后恢复。平台渠道使用上游固定链接。
+        requested: dict[str, Any] = {
+            "LaunchGamePCRegion": channel,
+            "LaunchGamePCGameSetting": "No",
+        }
+        if channel in ("CN", "Bilibili", "Global"):
+            if not launcher_path:
+                raise ValueError("所选游戏缺少鹰角启动器路径")
+            requested["LaunchGamePCLauncherPath"] = "Manual"
+            requested["LaunchGamePCLauncherExe"] = {"LauncherExe": str(launcher_path)}
+        options = normalize_task_options_by_task(
+            {task: requested},
+            [task],
+            interface,
+            controller_name=controller.name,
+            resource_name=resource.name,
+        )
+        plans = build_pretask_plans(
+            base_dir=root,
+            interface_model=interface,
+            controller=controller,
+            resource=resource,
+            selected_ids=[task],
+            task_options=options,
+            i18n_mapping={},
+        )
+        # 旧版本可能把未知选项改回默认的官服，必须核对最终传出的参数。
+        if not plans or any(plans[0].options.get(k) != v for k, v in requested.items()):
+            raise RuntimeError(
+                f"当前 MaaEnd 不支持按所选渠道 {channel} 启动，请更新 MaaEnd"
+            )
+        plan = plans[0]
+
+        async def launch() -> None:
+            # 预任务会派生启动器和游戏。只回收预任务本身，设备按用户的手停选项决定是否关闭游戏。
+            manager = ProcessManager()
+            try:
+                async with asyncio.timeout(self.script_config.run.hard_time_limit * 60):
+                    await manager.open_process(
+                        plan.executable,
+                        *plan.args,
+                        cwd=root,
+                        owned=False,
+                        breakaway=True,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                    )
+                    service = manager.launched_process
+                    if service is None:
+                        raise RuntimeError("无法启动 MaaEnd 的游戏启动预任务")
+                    output, _ = await service.communicate()
+                    code = service.returncode
+            finally:
+                await manager.kill()
+            if code != 0:
+                logger.error(
+                    f"MaaEnd 启动游戏失败（{code}），{output[-2048:].decode(errors='replace')}"
+                )
+                raise RuntimeError(f"MaaEnd 启动 {channel} 客户端失败")
+
+        return launch
+
     async def _start_game(self):
         from .config.binding import compatible
 
@@ -708,7 +783,18 @@ class AutoProxyTask(AutoProxyWorker):
         entry = self.device.control.config
         if not compatible(self.script_config.game_settings.controller_type, entry):
             raise ValueError("所选游戏设备与当前控制器不匹配")
-        await self.device.open()
+        open_with_launcher = getattr(self.device.control, "open_with_launcher", None)
+        if open_with_launcher is not None:
+            await open_with_launcher(
+                self.device.device_uid,
+                ticket=self.device.ticket,
+                prepare=self._prepare_pc_launch,
+            )
+        elif entry.info.channel == "CN":
+            # 旧版鹰角插件只支持官服，并自行完成启动。
+            await self.device.open()
+        else:
+            raise ValueError("请更新鹰角启动器插件后再使用所选发行渠道")
         expected = entry.info.path
         target = await asyncio.to_thread(_pc_client, expected)
         if not target:
@@ -864,10 +950,11 @@ class AutoProxyTask(AutoProxyWorker):
             )
         ):
             return await self._reject_account("MaaEnd 没有可执行任务，请检查任务配置")
-        if self.device is None and not await self.expander.bind_worker_device(self):
-            # 设备申请失败已在派发层记录，避免重复结算和通知。
-            self._skipped_reason = "设备申请失败"
-            return None
+        if self.device is None:
+            self._skipped_reason = await self.expander.bind_worker_device(self)
+            if self._skipped_reason is not None:
+                # 维护和设备申请失败已在派发层记录，避免重复结算和通知。
+                return None
         try:
             validate_device(self.script_config, self.cur_user_config, self.device)
         except ValueError as error:

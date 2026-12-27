@@ -93,14 +93,40 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
 
     maintenance_message = "终末地正在维护"
 
+    def _awaiting_account_game(self, user_config: MaaEndUserConfig) -> bool:
+        """分身首次挂载前引用可能失效，归还设备后也可能只剩无授权的快照。"""
+        from .config.binding import PC, compatible
+
+        uid = user_config.game.game_id
+        if (
+            self.account_game_scope is None
+            or self.script_config.game_settings.controller_type != PC
+            or uid == "@parent"
+        ):
+            return False
+        return uid == "-" or not compatible(
+            PC, config_manager.get_collection("games").get(uid)
+        )
+
     def maintenance_game(self, user_config: MaaEndUserConfig) -> str | None:
-        """按账号服务器声明宿主维护公告对应的游戏键，不支持的服务器不参与维护判断。"""
-        if isinstance(user_config, MaaEndUserConfig) and user_config.info.server in {
-            "官服",
-            "CN",
-        }:
-            return "endfield"
-        return None
+        """PC 按所选游戏实例判断官服维护，其他控制器仍按账号服务器判断。"""
+        from .config.binding import PC, compatible
+
+        if not isinstance(user_config, MaaEndUserConfig) or self._awaiting_account_game(
+            user_config
+        ):
+            return None
+        if self.script_config.game_settings.controller_type == PC:
+            uid = user_config.game.game_id
+            if uid == "@parent":
+                uid = self.script_config.game.game_id
+            if uid != "-":
+                game = config_manager.get_collection("games").get(uid)
+                if not compatible(PC, game):
+                    return None
+                return "endfield" if game.info.channel == "CN" else None
+        # 宿主可在尚未绑定设备时提前检查维护公告。旧账号仅在这里沿用服务器信息。
+        return "endfield" if user_config.info.server in {"官服", "CN"} else None
 
     def __init__(self, script, config, *, device=None):
         """绑定 L3 上下文并初始化安装访问、原生配置快照、更新准备与报告汇总状态。"""
@@ -286,13 +312,20 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
                 return True
         return await super()._prepare_dispatch_device(user)
 
-    async def bind_worker_device(self, worker) -> bool:
+    async def bind_worker_device(self, worker) -> str | None:
+        """完成派发前最后的设备申请和维护检查，返回已经登记的跳过原因。"""
         if worker.user_config is not self._user_config:
             raise RuntimeError("账号未持有当前配置锁")
+        deferred = self._awaiting_account_game(worker.user_config)
         if not await self._prepare_dispatch_device(worker.user_info):
-            return False
+            return "设备申请失败"
         worker.device = self._user_device
-        return True
+        if deferred and self._user_device is not None:
+            window = await self._maintenance_window(worker.user_config)
+            if window is not None:
+                await self._skip_maintenance(worker.user_info, window)
+                return window.reason
+        return None
 
     async def dispatch_users(self, users: tuple[TaskUserItem, ...]) -> None:
         try:

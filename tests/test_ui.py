@@ -198,8 +198,13 @@ async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
     assert not any(hint["field"] == "server" for hint in user._get_ui_hints()["info"])
     script.game_settings.controller_type = "Win32-Front"
     await script.commit()
+    assert not any(hint["field"] == "server" for hint in user._get_ui_hints()["info"])
+    script.game_settings.controller_type = "ADB"
+    await script.commit()
     assert any(hint["field"] == "server" for hint in user._get_ui_hints()["info"])
     assert user.info.server == resource_before
+    script.game_settings.controller_type = "Win32-Front"
+    await script.commit()
 
     prefix = f"/api/plugin/{NAME}"
     async with AsyncClient(
