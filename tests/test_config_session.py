@@ -12,10 +12,12 @@ from app.core import Config
 from app.core import Plugin as HostPlugin
 from app.core.task_manager import _TaskManager
 from app.models.config import PluginRecord, PluginRegistryCollection
+from auto_mas_core.host.utils import io as _utils_io
 from fastapi import FastAPI
 
 from auto_mas_maaend_adapter.config import MaaEndConfig
 from auto_mas_maaend_adapter.config_session import ProcessManager
+from auto_mas_maaend_adapter.expander import MaaEndExpander
 from auto_mas_maaend_adapter.plugin import Plugin
 
 
@@ -43,10 +45,18 @@ def _write_config(path, tasks):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("shared_exists", "native_exists"), [(True, True), (False, True), (True, False)]
+    ("shared_exists", "native_exists", "restore_failure"),
+    [
+        (True, True, None),
+        (False, True, None),
+        (True, False, None),
+        (True, True, "locked"),
+        (True, False, "locked"),
+        (True, True, "changed"),
+    ],
 )
 async def test_view_and_edit_open_the_same_shared_tasks(
-    monkeypatch, tmp_path_factory, shared_exists, native_exists
+    monkeypatch, tmp_path_factory, shared_exists, native_exists, restore_failure
 ):
     install = tmp_path_factory.mktemp("maaend-install")
     executable = install / "MaaEnd.exe"
@@ -126,7 +136,7 @@ async def test_view_and_edit_open_the_same_shared_tasks(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
 
-        async def open_session(mode, *, action, edit=None):
+        async def open_session(mode, *, action, edit=None, block_restore=False):
             response = await client.post(
                 "/api/dispatch/start",
                 json={
@@ -148,13 +158,67 @@ async def test_view_and_edit_open_the_same_shared_tasks(
                 if edit is not None:
                     _write_config(native, edit)
             finally:
-                stopped = await client.post(
-                    "/api/dispatch/stop",
-                    json={"taskId": task_id, "nativeConfigAction": action},
-                )
+                attempts = []
+
+                async def denied_restore(self):
+                    attempts.append(self)
+                    raise PermissionError("MaaEnd 原生配置仍被占用")
+
+                with monkeypatch.context() as patch:
+                    if block_restore:
+                        patch.setattr(
+                            MaaEndExpander,
+                            "_restore_script_config_from_temp",
+                            denied_restore,
+                        )
+                    stopped = await client.post(
+                        "/api/dispatch/stop",
+                        json={"taskId": task_id, "nativeConfigAction": action},
+                    )
                 stopped.raise_for_status()
                 assert stopped.json()["code"] == 200, stopped.json()
+                if block_restore:
+                    assert len(attempts) == 1, "释放安装锁后不得再次恢复"
             return observed
+
+        if restore_failure:
+            viewed = await open_session(
+                "ScriptView", action="close", block_restore=True
+            )
+            assert viewed == (saved_tasks, False)
+            snapshot = Path("data") / str(script_id) / "Temp"
+            state = _utils_io.read_native_config_snapshot(
+                snapshot, expected_script_id=str(script_id)
+            )
+            assert state is not None and state.original_exists == native_exists
+            if native_exists:
+                assert (snapshot / "mxu-MaaEnd.json").read_bytes() == original_native
+            assert shared.read_bytes() == original_shared
+            if restore_failure == "changed":
+                # 上次会话结束后用户自行修改了原生配置，恢复时不能覆盖该改动。
+                _write_config(native, [("ProtocolSpace", False)])
+                external_config = native.read_bytes()
+            assert await open_session("ScriptView", action="close") == (
+                saved_tasks,
+                False,
+            )
+            assert not snapshot.exists()
+            assert shared.read_bytes() == original_shared
+            if restore_failure == "changed":
+                retained = snapshot.with_name("Temp.unresolved")
+                assert native.read_bytes() == external_config
+                assert (retained / "mxu-MaaEnd.json").read_bytes() == original_native
+                assert (
+                    _utils_io.read_native_config_snapshot(
+                        retained, expected_script_id=str(script_id)
+                    )
+                    is not None
+                )
+            elif native_exists:
+                assert native.read_bytes() == original_native
+            else:
+                assert not native.parent.exists()
+            return
 
         viewed = await open_session(
             "ScriptView", action="close", edit=[("ProtocolSpace", False)]

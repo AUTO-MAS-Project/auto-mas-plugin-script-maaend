@@ -119,6 +119,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         self.error_image_start_ns: int | None = None
         self.error_screenshot_paths: list[Path] = []
         self._install_access = ExitStack()
+        self._install_access_released = False
         self._program_update_prepared = False
         self._update_candidate: script_update.PreparedUpdate | str | None = None
         # 本轮被维护时段挡下的账号；全部账号都在维护期时报告改成维护提示。
@@ -822,13 +823,20 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             if self._keep_script_config_changes():
                 logger.info("原生来源配置会话成功，保留 MaaEnd 原生配置")
             else:
-                await self._restore_script_config_from_temp()
+                try:
+                    await self._restore_script_config_from_temp()
+                except Exception as error:
+                    logger.opt(exception=True).error(
+                        f"原生配置恢复失败，已保留快照以供下次恢复: {error}"
+                    )
+                    raise
             self._cleanup_script_config_temp()
 
             if self.task_info.mode == TaskMode.AUTO_PROXY:
                 await config_manager.flush()
                 await self._push_proxy_report()
         finally:
+            self._install_access_released = True
             self._install_access.close()
 
     async def _push_proxy_report(self) -> None:
@@ -941,10 +949,17 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         """标记托管异常，尽力还原原生配置并发布错误提示。"""
         await self.script_info.set_state(status="异常")
         logger.opt(exception=True).warning(f"MaaEnd任务出现异常: {exc}")
-        if self.prepared:
-            with suppress(Exception):
+        # 正常结束的恢复失败会进入此处，但此时安装锁已释放；
+        # 留下已提交的快照，由下一次持锁进入时恢复，不再无锁改写安装目录。
+        if self.prepared and not self._install_access_released:
+            try:
                 await self._restore_script_config_from_temp()
-            self._cleanup_script_config_temp()
+            except Exception as error:
+                logger.opt(exception=True).warning(
+                    f"原生配置恢复失败，已保留快照以供下次恢复: {error}"
+                )
+            else:
+                self._cleanup_script_config_temp()
         if self.task_info.mode == TaskMode.AUTO_PROXY and self.user_config:
             with suppress(Exception):
                 await config_manager.flush()
@@ -1033,6 +1048,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             self.temp_path,
             self.maaend_config_dir,
             expected_script_id=self.script_info.info.script_id,
+            preserve_on_mismatch=True,
         )
         if result == "restored":
             logger.info("已恢复上次中断前的 MaaEnd 原始配置")
@@ -1043,7 +1059,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             )
         elif result == "skipped":
             logger.warning(
-                "检测到 MaaEnd 原生配置在中断后被改动, 已保留当前配置并丢弃旧快照"
+                "检测到 MaaEnd 原生配置在中断后被改动, 已保留当前配置和原始快照以便手动恢复"
             )
 
     def _cleanup_script_config_temp(self) -> None:
