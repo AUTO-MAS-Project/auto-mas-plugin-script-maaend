@@ -487,6 +487,15 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             script_id=self.script_info.info.script_id,
         ):
             self.had_original_script_config = True
+        elif self.task_info.mode == TaskMode.SCRIPT_VIEW:
+            # 共享配置可在原生目录缺失时打开，查看结束后应恢复为缺失状态。
+            self.temp_path.mkdir(parents=True)
+            _utils_io.write_native_config_snapshot(
+                self.temp_path,
+                script_id=self.script_info.info.script_id,
+                original_exists=False,
+                baseline="",
+            )
 
         # 任务级一次性归档 MaaEnd 原生配置（项目级池，指纹去重，失败不阻断
         # 任务）：原生配置物理上跨账号共享，只代表「本轮任务动手前」的安装
@@ -1010,6 +1019,8 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             return
         if not self.had_original_script_config:
             _utils_io.force_rmtree(self.maaend_config_dir)
+            if self.maaend_config_dir.exists():
+                raise OSError(f"未能清理任务期注入的配置目录: {self.maaend_config_dir}")
             return
 
         logger.info(f"复原 MaaEnd 脚本配置文件: {self.temp_path}")
