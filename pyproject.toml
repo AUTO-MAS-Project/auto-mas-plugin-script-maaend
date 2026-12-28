@@ -28,7 +28,7 @@ Repository = "https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-maaend"
 where = ["src"]
 
 [tool.setuptools.package-data]
-auto_mas_maaend_adapter = ["ui/*", "ui/**/*", "i18n/*.json", "auto_mas_icon.png", "issue-report.json"]
+auto_mas_maaend_adapter = ["ui/*", "ui/**/*", "i18n/*.json", "auto_mas_icon.png", "issue-report.json", "api.pyi", "services.json", "py.typed"]
 
 [tool.pytest.ini_options]
 addopts = ["--import-mode=importlib"]

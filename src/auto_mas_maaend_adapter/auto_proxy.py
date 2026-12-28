@@ -23,12 +23,13 @@ import tempfile
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from time import monotonic, time, time_ns
 from typing import Any
 
-from auto_mas_core import AutoProxyWorker
+from auto_mas_core import AutoProxyWorker, DeviceHandle
 from auto_mas_core.adapters.script import (
     begin_attempt,
     point,
@@ -138,6 +139,11 @@ _ANDROID_CLOSE = "CloseGame"
 _MANAGED_ANDROID = {_MAAEND_ANDROID_OPEN_GAME_TASK, _ANDROID_CLOSE}
 _LAUNCH_GAME_PC = "LaunchGamePC"
 _MAAEND_LAUNCH_GAME_PRETASK = f"__MXU_PRETASK__{_LAUNCH_GAME_PC}"
+# 仅在本账号的标准设备启动调用中提供预任务，不把可执行对象写入设备配置或跨分身传输。
+pc_launch_request: ContextVar[
+    tuple[DeviceHandle, Callable[[str, Path | None], Callable[[], Awaitable[None]]]]
+    | None
+] = ContextVar("maaend_pc_launch_request", default=None)
 _MAAEND_CLOSE_GAME_TASK = "CloseGamePC"
 _CLOUD_WEB_LAUNCH_TASK = f"__MXU_PRETASK__{CLOUD_WEB_LAUNCH_PRETASK}"
 _CLOUD_WEB_LOGIN_MESSAGE = "云终末地网页端需要重新登录，请在壳窗口完成登录后重试"
@@ -164,11 +170,8 @@ class UnsupportedLauncherPlugin(ValueError):
 
 
 def _bound_client(device) -> Path | None:
-    """本轮设备已按启动器配置解析目录。兼容只提供保存路径的旧版插件。"""
-    if device is None:
-        return None
-    current = getattr(device.control, "path", None)
-    return current if isinstance(current, Path) else device.control.config.info.path
+    """设备在订阅加锁前已将当前安装位置写回绑定的游戏配置。"""
+    return device.control.config.info.path if device is not None else None
 
 
 def _pc_client(expected: Path | None):
@@ -803,13 +806,12 @@ class AutoProxyTask(AutoProxyWorker):
             self.device.device_uid,
         ):
             raise ValueError("所选游戏设备与当前控制器不匹配")
-        open_with_launcher = getattr(self.device.control, "open_with_launcher", None)
-        if open_with_launcher is not None:
-            await open_with_launcher(
-                self.device.device_uid,
-                ticket=self.device.ticket,
-                prepare=self._prepare_pc_launch,
-            )
+        if hasattr(entry.info, "arknights_path"):
+            token = pc_launch_request.set((self.device, self._prepare_pc_launch))
+            try:
+                await self.device.open()
+            finally:
+                pc_launch_request.reset(token)
         elif entry.info.channel == "CN":
             # 旧版鹰角插件只支持官服，并自行完成启动。
             await self.device.open()

@@ -118,16 +118,24 @@ def pc_worker(tmp_path, monkeypatch):
         ),
     )
 
-    async def open_with_launcher(uid, *, ticket, prepare):
-        assert uid == "client" and ticket is device.ticket
+    from auto_mas_maaend_adapter.plugin import Plugin
+
+    provider = Plugin(config=None)
+    game.info.arknights_path = None
+    game.devices = {"client": SimpleNamespace(uid="client")}
+
+    async def open_device():
+        assert provider.pc_launch("arknights", device.ticket) is None
+        assert provider.pc_launch(device.device_uid, object()) is None
+        prepare = provider.pc_launch(device.device_uid, device.ticket)
         launch = prepare(game.info.channel, game.info.launcher_path)
         await launch()
 
     device = SimpleNamespace(
         device_uid="client",
         ticket=object(),
-        open=AsyncMock(),
-        control=SimpleNamespace(config=game, open_with_launcher=open_with_launcher),
+        open=AsyncMock(side_effect=open_device),
+        control=SimpleNamespace(config=game),
     )
     worker = SimpleNamespace(
         device=device,
@@ -160,9 +168,9 @@ async def test_pc_game_filter_and_launch_follow_the_resolved_client(
         await auto_proxy.AutoProxyTask._start_game(worker)
     manager.open_process.assert_not_awaited()
     info.path = info.path.with_name("Endfield.exe")
-    ctrl.path = info.path.parent / "移动后" / info.path.name
+    info.path = info.path.parent / "移动后" / info.path.name
     monkeypatch.setattr(auto_proxy, "_pc_client", lambda path: path)
-    assert await auto_proxy.AutoProxyTask._start_game(worker) == ctrl.path
+    assert await auto_proxy.AutoProxyTask._start_game(worker) == info.path
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
@@ -183,7 +191,7 @@ async def test_pc_launch_uses_bound_game_channel(pc_worker, channel):
     account.game = worker.script_config.game
     validate_device(worker.script_config, account, device)
     assert await auto_proxy.AutoProxyTask._start_game(worker) == "target"
-    device.open.assert_not_awaited()
+    device.open.assert_awaited_once_with()
     manager.kill.assert_awaited_once()
     run = manager.open_process
     run.assert_awaited_once()
@@ -210,7 +218,8 @@ async def test_unsupported_channel_never_defaults_to_cn(pc_worker):
     with pytest.raises(auto_proxy.UnsupportedLaunchChannel, match="Bilibili"):
         await auto_proxy.AutoProxyTask._start_game(worker)
     manager.open_process.assert_not_awaited()
-    worker.device.open.assert_not_awaited()
+    worker.device.open.assert_awaited_once_with()
+    assert auto_proxy.pc_launch_request.get() is None
 
 
 async def test_failed_pretask_never_starts_second_launcher(pc_worker):
@@ -220,7 +229,8 @@ async def test_failed_pretask_never_starts_second_launcher(pc_worker):
         await auto_proxy.AutoProxyTask._start_game(worker)
     manager.open_process.assert_awaited_once()
     manager.kill.assert_awaited_once()
-    worker.device.open.assert_not_awaited()
+    worker.device.open.assert_awaited_once_with()
+    assert auto_proxy.pc_launch_request.get() is None
 
 
 async def test_bound_client_uses_only_device(tmp_path, monkeypatch):

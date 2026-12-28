@@ -16,15 +16,19 @@
 
 插件把宿主原来的三处注册收成一份声明：脚本/账号/计划表模型（decl）、L3 展开器
 （MaaEndExpander）与自带的能力服务（MaaEndConfigService，给托管编辑页读资源与
-游戏分辨率）。HTTP 端点仍写在 api.py，这里只按宿主脚本路由的前缀接入，路径保持
+游戏分辨率）。HTTP 端点写在 script_api.py，这里只按宿主脚本路由的前缀接入，路径保持
 /api/scripts/maaend/*。
 """
 
+from collections.abc import Awaitable, Callable
 from functools import partial
+from pathlib import Path
+from uuid import UUID
 
 from auto_mas_core import (
     Config,
     ExecutionSessionCheckReason,
+    LockTicket,
     ScriptAdapterPlugin,
     ScriptEntry,
     ScriptTypeDecl,
@@ -39,13 +43,13 @@ from auto_mas_core.adapters.script import (
 # 分辨率与显示模式读的是终末地 PC 客户端（Unity）写在注册表里的项。
 from fastapi import APIRouter
 
-from .api import router as maaend_router
 from .config import MaaEndConfig, MaaEndPlanConfig, MaaEndUserConfig
 from .config_service import MaaEndConfigService
 from .expander import MaaEndExpander
 from .panel_api import PLUGIN_ID
 from .panel_api import router as panel_router
 from .resource_loader import load_maaend_controller_protocol
+from .script_api import router as maaend_router
 from .tools.restore_service import RESTORE_POOLS
 
 # 所有专项端点归入插件命名空间，面板统一经插件网关调用。
@@ -95,6 +99,8 @@ class Plugin(ScriptAdapterPlugin):
     """MaaEnd 专项插件入口。"""
 
     wants = ("obs.save_replay",)
+    provides_services = {"maaend.v1.pc_launch": "pc_launch"}
+
     script_type_key = "MaaEnd"
     api_router = router
     decl = ScriptTypeDecl(
@@ -115,6 +121,20 @@ class Plugin(ScriptAdapterPlugin):
         execution_session_prepare=MaaEndExpander.prepare_execution_session,
         activity_game="endfield",
     )
+
+    def pc_launch(
+        self, device_uid: UUID, ticket: LockTicket
+    ) -> Callable[[str, Path | None], Callable[[], Awaitable[None]]] | None:
+        """仅为发起本次启动的设备和订阅票据提供 MaaEnd 的 LaunchGamePC 预任务。"""
+        from .auto_proxy import pc_launch_request
+
+        request = pc_launch_request.get()
+        if request is None:
+            return None
+        device, prepare = request
+        if device.device_uid != device_uid or device.ticket is not ticket:
+            return None
+        return prepare
 
     async def pre_enable(self) -> None:
         """绑定托管和账号使用的配置集合，准备项目选项服务。"""

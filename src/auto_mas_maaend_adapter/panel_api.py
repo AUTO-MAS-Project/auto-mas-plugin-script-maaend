@@ -10,9 +10,9 @@ from auto_mas_core.host.models_schema import ComboBoxOut
 from auto_mas_core.host.utils import MAAEND_INVENTORY_TARGET_DEFAULTS, UTC4
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from .api import MaaEndOptionsOut
 from .config import MaaEndConfig, MaaEndPlanConfig, MaaEndUserConfig
 from .resource_loader import MaaEndResourceLoader, get_loaded_maaend_options
+from .script_api import MaaEndOptionsOut
 
 PLUGIN_ID = "maaend_adapter"
 router = APIRouter()
