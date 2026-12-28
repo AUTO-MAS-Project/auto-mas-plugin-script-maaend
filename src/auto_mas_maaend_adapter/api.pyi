@@ -2,19 +2,9 @@
 # provider: maaend_adapter
 # package: auto_mas_maaend_adapter
 # class: Plugin (auto_mas_maaend_adapter.plugin)
-# services: 1
+# services: 0
 
 from typing import Any, Literal, Protocol, overload
-from auto_mas_core import LockTicket
-from collections.abc import Awaitable
-from collections.abc import Callable
-from pathlib import Path
-from uuid import UUID
-
-class MaaendV1PcLaunchCall(Protocol):
-    def __call__(self, device_uid: UUID, ticket: LockTicket) -> Callable[[str, Path | None], Callable[[], Awaitable[None]]] | None:
-        "仅为发起本次启动的设备和订阅票据提供 MaaEnd 的 LaunchGamePC 预任务。"
-        ...
 
 class AutoMasMaaendAdapterServices(Protocol):
-    def require(self, name: Literal['maaend.v1.pc_launch'], /) -> MaaendV1PcLaunchCall: ...
+    ...

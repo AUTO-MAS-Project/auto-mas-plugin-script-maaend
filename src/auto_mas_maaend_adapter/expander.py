@@ -62,6 +62,7 @@ from auto_mas_core.host.utils_common_fluxdown_cli import FluxdownCancelUnconfirm
 from . import notifications as _format_maaend
 from .config import MaaEndConfig, MaaEndUserConfig
 from .config_session import ScriptConfigTask, ScriptViewTask, maaend_config_base
+from .device_update import DeviceUpdates
 from .resource_loader import (
     CLOUD_WEB_CONTROLLER,
     MaaEndResourceLoader,
@@ -140,6 +141,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         self.prepared = False
         # 只跨账号保留本轮设备和关闭应用所需的公开客户端选项。
         self.pending_device = None
+        self.device_updates = DeviceUpdates()
         self.pending_client = {}
         self._stop_requested = False
         self.error_image_start_ns: int | None = None
@@ -509,7 +511,19 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         return None
 
     async def prepare(self) -> None:
-        """快照归档原生配置，再接管终末地客户端更新。"""
+        """复核当前桌面的默认设备，再快照归档原生配置。"""
+        from .config.binding import PC
+
+        if (
+            self.task_info.mode == TaskMode.AUTO_PROXY
+            and self.script_config.game_settings.controller_type == PC
+            and self.device is not None
+        ):
+            prepared = getattr(self, "device_preparation", None)
+            if isinstance(prepared, DeviceUpdates):
+                self.device_updates = prepared
+            # 分身只在目标桌面执行。失败保留给使用该设备的账号，不中止 L3。
+            await self.device_updates.ensure(self.script_info, self.device)
 
         # 与旧实现一致：开始时间在检查通过、进入准备阶段时取，不把等锁与检查算进去。
         self.begin_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

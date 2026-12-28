@@ -7,19 +7,6 @@
     "class": "Plugin",
     "module": "auto_mas_maaend_adapter.plugin"
   },
-  "services": [
-    {
-      "service": "maaend.v1.pc_launch",
-      "method": "pc_launch",
-      "protocol": "MaaendV1PcLaunchCall",
-      "async": false,
-      "overload": false,
-      "signature": [
-        "def __call__(self, device_uid: UUID, ticket: LockTicket) -> Callable[[str, Path | None], Callable[[], Awaitable[None]]] | None: ..."
-      ],
-      "line": 125,
-      "doc": "仅为发起本次启动的设备和订阅票据提供 MaaEnd 的 LaunchGamePC 预任务。"
-    }
-  ],
+  "services": [],
   "warnings": []
 }

@@ -20,15 +20,11 @@
 /api/scripts/maaend/*。
 """
 
-from collections.abc import Awaitable, Callable
 from functools import partial
-from pathlib import Path
-from uuid import UUID
 
 from auto_mas_core import (
     Config,
     ExecutionSessionCheckReason,
-    LockTicket,
     ScriptAdapterPlugin,
     ScriptEntry,
     ScriptTypeDecl,
@@ -45,6 +41,7 @@ from fastapi import APIRouter
 
 from .config import MaaEndConfig, MaaEndPlanConfig, MaaEndUserConfig
 from .config_service import MaaEndConfigService
+from .device_update import prefetch_device
 from .expander import MaaEndExpander
 from .panel_api import PLUGIN_ID
 from .panel_api import router as panel_router
@@ -99,7 +96,6 @@ class Plugin(ScriptAdapterPlugin):
     """MaaEnd 专项插件入口。"""
 
     wants = ("obs.save_replay",)
-    provides_services = {"maaend.v1.pc_launch": "pc_launch"}
 
     script_type_key = "MaaEnd"
     api_router = router
@@ -120,21 +116,13 @@ class Plugin(ScriptAdapterPlugin):
         execution_session_check=execution_session_check,
         execution_session_prepare=MaaEndExpander.prepare_execution_session,
         activity_game="endfield",
+        # 旧 SDK 没有设备预处理阶段，仍在正式取得设备后补做。
+        **(
+            {"device_prefetch": prefetch_device}
+            if hasattr(ScriptTypeDecl, "device_prefetch")
+            else {}
+        ),
     )
-
-    def pc_launch(
-        self, device_uid: UUID, ticket: LockTicket
-    ) -> Callable[[str, Path | None], Callable[[], Awaitable[None]]] | None:
-        """仅为发起本次启动的设备和订阅票据提供 MaaEnd 的 LaunchGamePC 预任务。"""
-        from .auto_proxy import pc_launch_request
-
-        request = pc_launch_request.get()
-        if request is None:
-            return None
-        device, prepare = request
-        if device.device_uid != device_uid or device.ticket is not ticket:
-            return None
-        return prepare
 
     async def pre_enable(self) -> None:
         """绑定托管和账号使用的配置集合，准备项目选项服务。"""

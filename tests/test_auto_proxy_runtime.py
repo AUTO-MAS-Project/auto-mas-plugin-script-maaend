@@ -397,9 +397,9 @@ async def test_channel_mismatch_stops_account_but_launch_fault_retries(
 ):
     runner = await _build_task(installation, [{"Info": {"IfQuickConfig": False}}])
     _write_queue(installation, runner)
-    message = "当前 MaaEnd 不支持按所选渠道 Bilibili 启动，请更新 MaaEnd"
+    message = "请先升级鹰角插件，当前版本不支持所选渠道"
     runtime.start_game.side_effect = (
-        auto_proxy.UnsupportedLaunchChannel(message)
+        auto_proxy.UnsupportedLauncherPlugin(message)
         if unsupported
         else RuntimeError("临时故障")
     )
@@ -1818,6 +1818,46 @@ async def test_direct_independent_device_then_parent(
     expected = 1 if skip_middle else 2
     assert acquire.await_count == release.await_count == expected
     assert events == ["close", "release", "parent"] * expected
+
+
+async def test_default_update_failure_only_blocks_matching_accounts(
+    installation, runtime, monkeypatch
+):
+    from app.core import GameManager
+    from app.task import user_expander
+
+    from auto_mas_maaend_adapter.device_update import prefetch_device
+
+    account = {"Info": {"IfQuickConfig": False}}
+    runner = await _build_task(installation, [account] * 3)
+    _write_queue(installation, runner, ("ProtocolSpace",))
+    independent = await _independent_device(installation)
+    independent.control.config.info.channel = "Bilibili"
+    await independent.control.config.commit()
+    second = list(runner.script_config.users.values())[1]
+    second.game.game_id = independent.control.config.uid
+    second.game.device_id = independent.device_uid
+    await second.commit()
+    acquire = AsyncMock(return_value=(independent.ticket, independent))
+    monkeypatch.setattr(user_expander, "acquire_configured_device", acquire)
+    monkeypatch.setattr(GameManager, "unsubscribe", AsyncMock())
+    parent_update = AsyncMock(side_effect=TimeoutError("下载超时"))
+    runner.device.control.can_update_game = lambda uid: True
+    independent.control.can_update_game = lambda uid: True
+    runner.device.control.update_game = parent_update
+    independent.control.update_game = AsyncMock(return_value="ready")
+    runner.device_preparation = await prefetch_device(runner.script_config)(
+        runner.script_info, runner.device
+    )
+    await asyncio.wait_for(runner.run(), timeout=8)
+    assert [u.status for u in runner.script_info.user_list] == ["异常", "完成", "异常"]
+    parent_update.assert_awaited_once_with(
+        runner.device.device_uid, ticket=runner.device.ticket
+    )
+    independent.control.update_game.assert_awaited_once_with(
+        independent.device_uid, ticket=independent.ticket
+    )
+    assert len(runtime.launches) == 1
 
 
 async def test_android_failed_handoff_restarts_instance(
