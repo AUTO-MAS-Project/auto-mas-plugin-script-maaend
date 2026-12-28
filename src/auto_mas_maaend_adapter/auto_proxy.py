@@ -155,6 +155,22 @@ _MXU_TASKS_COMPLETED = re.compile(
 )
 
 
+class UnsupportedLaunchChannel(RuntimeError):
+    """上游无法按选定渠道启动。尚未向进程发送启动命令。"""
+
+
+class UnsupportedLauncherPlugin(ValueError):
+    """旧版游戏插件没有所选渠道的启动入口。"""
+
+
+def _bound_client(device) -> Path | None:
+    """本轮设备已按启动器配置解析目录。兼容只提供保存路径的旧版插件。"""
+    if device is None:
+        return None
+    current = getattr(device.control, "path", None)
+    return current if isinstance(current, Path) else device.control.config.info.path
+
+
 def _pc_client(expected: Path | None):
     """MXU 不能按 PID 连接，绑定和原生启动均须排除同名目标。"""
     from auto_mas_core.host.utils_common_process_operations import (
@@ -741,7 +757,7 @@ class AutoProxyTask(AutoProxyWorker):
         )
         # 旧版本可能把未知选项改回默认的官服，必须核对最终传出的参数。
         if not plans or any(plans[0].options.get(k) != v for k, v in requested.items()):
-            raise RuntimeError(
+            raise UnsupportedLaunchChannel(
                 f"当前 MaaEnd 不支持按所选渠道 {channel} 启动，请更新 MaaEnd"
             )
         plan = plans[0]
@@ -794,8 +810,10 @@ class AutoProxyTask(AutoProxyWorker):
             # 旧版鹰角插件只支持官服，并自行完成启动。
             await self.device.open()
         else:
-            raise ValueError("请更新鹰角启动器插件后再使用所选发行渠道")
-        expected = entry.info.path
+            raise UnsupportedLauncherPlugin(
+                f"请更新鹰角启动器插件后再使用所选发行渠道 {entry.info.channel}"
+            )
+        expected = _bound_client(self.device)
         target = await asyncio.to_thread(_pc_client, expected)
         if not target:
             raise RuntimeError("启动入口已返回，当前会话未找到终末地客户端")
@@ -1679,6 +1697,12 @@ class AutoProxyTask(AutoProxyWorker):
                         self.emulator_info = await self.device.control.device_info(
                             self.device.device_uid
                         )
+            except (UnsupportedLaunchChannel, UnsupportedLauncherPlugin) as error:
+                # 尚未发出启动请求。只把本地生成的升级提示写入本账号历史。
+                self.game_start_attempted = self.device_close_pending = False
+                self.retryable = False
+                await self.handle_pre_maaend_error(str(error), kill_game=False)
+                break
             except Exception as e:
                 await self.handle_pre_maaend_error(
                     error_title,
@@ -3008,7 +3032,7 @@ class AutoProxyTask(AutoProxyWorker):
     async def _failure_window_handle(self) -> int | None:
         if self.script_config.game_settings.controller_type != "Win32-Front":
             return None
-        expected = self.device.control.config.info.path if self.device else None
+        expected = _bound_client(self.device)
         target = await asyncio.to_thread(_pc_client, expected)
         if target is None:
             return None

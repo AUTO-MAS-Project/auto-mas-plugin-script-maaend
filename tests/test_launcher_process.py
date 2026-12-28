@@ -146,6 +146,25 @@ def pc_worker(tmp_path, monkeypatch):
     return worker, interface, manager
 
 
+async def test_pc_game_filter_and_launch_follow_the_resolved_client(
+    pc_worker, monkeypatch
+):
+    from auto_mas_maaend_adapter.config.binding import compatible
+
+    worker, _, manager = pc_worker
+    ctrl = worker.device.control
+    info = ctrl.config.info
+    info.path = info.path.with_name("Arknights.exe")
+    assert not compatible("Win32-Front", ctrl.config)
+    with pytest.raises(ValueError, match="控制器不匹配"):
+        await auto_proxy.AutoProxyTask._start_game(worker)
+    manager.open_process.assert_not_awaited()
+    info.path = info.path.with_name("Endfield.exe")
+    ctrl.path = info.path.parent / "移动后" / info.path.name
+    monkeypatch.setattr(auto_proxy, "_pc_client", lambda path: path)
+    assert await auto_proxy.AutoProxyTask._start_game(worker) == ctrl.path
+
+
 @pytest.mark.parametrize("channel", CHANNELS)
 async def test_pc_launch_uses_bound_game_channel(pc_worker, channel):
     from auto_mas_maaend_adapter.config.binding import validate_device
@@ -188,7 +207,7 @@ async def test_unsupported_channel_never_defaults_to_cn(pc_worker):
     interface.option["LaunchGamePCRegion"].cases = interface.option[
         "LaunchGamePCRegion"
     ].cases[:1]
-    with pytest.raises(RuntimeError, match="Bilibili"):
+    with pytest.raises(auto_proxy.UnsupportedLaunchChannel, match="Bilibili"):
         await auto_proxy.AutoProxyTask._start_game(worker)
     manager.open_process.assert_not_awaited()
     worker.device.open.assert_not_awaited()

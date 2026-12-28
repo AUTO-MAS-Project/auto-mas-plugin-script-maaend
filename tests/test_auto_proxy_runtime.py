@@ -326,6 +326,35 @@ def runtime(monkeypatch, installation):
     )
 
 
+@pytest.mark.parametrize("unsupported", [True, False])
+async def test_channel_mismatch_stops_account_but_launch_fault_retries(
+    installation, runtime, unsupported
+):
+    runner = await _build_task(installation, [{"Info": {"IfQuickConfig": False}}])
+    _write_queue(installation, runner)
+    message = "当前 MaaEnd 不支持按所选渠道 Bilibili 启动，请更新 MaaEnd"
+    runtime.start_game.side_effect = (
+        auto_proxy.UnsupportedLaunchChannel(message)
+        if unsupported
+        else RuntimeError("临时故障")
+    )
+    await asyncio.wait_for(runner.run(), timeout=5)
+    account = runner.script_info.user_list[0]
+    assert account.status == "异常", (runner.error, account.result)
+    assert runtime.start_game.await_count, (runner.error, account.result)
+    assert not runtime.launches
+    assert (
+        runtime.start_game.await_count
+        == len(account.log_record)
+        == (1 if unsupported else 2)
+    )
+    history = next(iter(account.log_record.values())).content
+    if unsupported:
+        assert message in str(history)
+    else:
+        assert "游戏启动失败" in str(history) and "临时故障" not in str(history)
+
+
 async def test_legacy_web_controller_kept_but_blocked(installation, runtime):
     runner = await _build_task(installation, [{}], controller="CloudWeb")
     await asyncio.wait_for(runner.run(), timeout=5)

@@ -1,5 +1,7 @@
 """从已登记的游戏目标收窄本专项可使用的控制器。"""
 
+from pathlib import Path
+
 from auto_mas_core import AccountGameBinding, GameBinding, config_manager
 from auto_mas_core.host.config import NodeState
 from auto_mas_core.host.core import GameManager
@@ -15,10 +17,13 @@ def compatible(controller, game):
     if game is None:
         return False
     if controller == PC:
+        # 新版鹰角插件也能导入明日方舟。旧版未配置路径的实例仍可在设置中补全。
+        path = getattr(game.info, "path", None)
         return (
             GameManager.game_type_key(game) == "hypergryph_launcher"
             and game.info.type == "client"
             and game.info.channel in PC_CHANNELS
+            and (not path or Path(path).name.casefold() == "endfield.exe")
         )
     return (
         controller in ANDROID
