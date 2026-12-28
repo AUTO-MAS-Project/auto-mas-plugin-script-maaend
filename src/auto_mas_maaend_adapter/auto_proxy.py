@@ -797,7 +797,11 @@ class AutoProxyTask(AutoProxyWorker):
         if not self.device:
             raise ValueError("未绑定终末地客户端")
         entry = self.device.control.config
-        if not compatible(self.script_config.game_settings.controller_type, entry):
+        if not compatible(
+            self.script_config.game_settings.controller_type,
+            entry,
+            self.device.device_uid,
+        ):
             raise ValueError("所选游戏设备与当前控制器不匹配")
         open_with_launcher = getattr(self.device.control, "open_with_launcher", None)
         if open_with_launcher is not None:

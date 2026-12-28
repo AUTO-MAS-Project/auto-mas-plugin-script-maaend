@@ -315,7 +315,7 @@
   "plugins.maaend_adapter.script.config.action.import_native.label": "Import existing MaaEnd settings",
   "plugins.maaend_adapter.script.config.game.label": "Game management",
   "plugins.maaend_adapter.script.config.game.controller_type.label": "Controller",
-  "plugins.maaend_adapter.script.config.game.controller_type.tip": "Use the CN Hypergryph launcher on PC or an emulator on Android. Check the target and device after switching. The web client is unsupported.",
+  "plugins.maaend_adapter.script.config.game.controller_type.tip": "On PC, the Hypergryph launcher uses the distribution channel of the linked game instance. Android uses an emulator. Check the game and device after switching. The web client is unsupported.",
   "plugins.maaend_adapter.script.config.game.game_id.label": "Emulator or client",
   "plugins.maaend_adapter.script.config.game.game_id.tip": "Accounts that inherit this profile use this game. Only compatible targets appear. Add missing targets in Game Management.",
   "plugins.maaend_adapter.script.config.game.device_id.label": "Instance or device",

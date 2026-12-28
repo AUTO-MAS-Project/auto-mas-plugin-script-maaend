@@ -315,7 +315,7 @@
   "plugins.maaend_adapter.script.config.action.import_native.label": "既存の MaaEnd 設定を取り込む",
   "plugins.maaend_adapter.script.config.game.label": "ゲーム管理",
   "plugins.maaend_adapter.script.config.game.controller_type.label": "コントローラー",
-  "plugins.maaend_adapter.script.config.game.controller_type.tip": "PC は中国版の Hypergryph ランチャー、Android はエミュレーターを使用します。変更後はゲームと端末を確認してください。ブラウザー版は未対応です。",
+  "plugins.maaend_adapter.script.config.game.controller_type.tip": "PC では、連携したゲームインスタンスの配信チャネルに応じて Hypergryph ランチャーを使用します。Android ではエミュレーターを使用します。変更後はゲームと端末を確認してください。ブラウザー版は未対応です。",
   "plugins.maaend_adapter.script.config.game.game_id.label": "エミュレーター / クライアント",
   "plugins.maaend_adapter.script.config.game.game_id.tip": "プロファイルの端末を引き継ぐアカウントが使用します。対応するゲームのみ表示されます。必要なゲームはゲーム管理で追加してください。",
   "plugins.maaend_adapter.script.config.game.device_id.label": "インスタンス / 端末",

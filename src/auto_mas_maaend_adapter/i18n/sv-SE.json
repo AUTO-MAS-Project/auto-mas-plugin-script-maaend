@@ -315,7 +315,7 @@
   "plugins.maaend_adapter.script.config.action.import_native.label": "Importera MaaEnd-inställningar",
   "plugins.maaend_adapter.script.config.game.label": "Spelhantering",
   "plugins.maaend_adapter.script.config.game.controller_type.label": "Styrenhet",
-  "plugins.maaend_adapter.script.config.game.controller_type.tip": "På PC används Hypergryphs kinesiska klient och på Android en emulator. Kontrollera spel och enhet efter byte. Webbversionen stöds inte.",
+  "plugins.maaend_adapter.script.config.game.controller_type.tip": "På PC använder Hypergryphs startprogram den distributionskanal som hör till den kopplade spelinstansen. Android använder en emulator. Kontrollera spel och enhet efter byte. Webbversionen stöds inte.",
   "plugins.maaend_adapter.script.config.game.game_id.label": "Emulator eller klient",
   "plugins.maaend_adapter.script.config.game.game_id.tip": "Konton som ärver profilens enhet använder detta spel. Bara kompatibla mål visas. Lägg till mål som saknas i spelhanteringen.",
   "plugins.maaend_adapter.script.config.game.device_id.label": "Instans eller enhet",

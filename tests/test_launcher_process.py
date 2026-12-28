@@ -234,7 +234,9 @@ async def test_bound_client_uses_only_device(tmp_path, monkeypatch):
             type="client", channel="CN", path=tmp_path / "Endfield.exe"
         )
     )
-    device = SimpleNamespace(open=AsyncMock(), control=SimpleNamespace(config=game))
+    device = SimpleNamespace(
+        open=AsyncMock(), control=SimpleNamespace(config=game), device_uid="client"
+    )
     worker = SimpleNamespace(
         device=device,
         _native_launch=AsyncMock(),

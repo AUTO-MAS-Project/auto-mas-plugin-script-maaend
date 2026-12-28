@@ -417,7 +417,11 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         if (
             str(binding.game_id) != str(game.uid)
             or str(binding.device_id) != str(self.device.device_uid)
-            or not compatible(script_config.game_settings.controller_type, game)
+            or not compatible(
+                script_config.game_settings.controller_type,
+                game,
+                self.device.device_uid,
+            )
         ):
             return "托管游戏设备与当前控制器不匹配，请重新选择"
         return None

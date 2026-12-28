@@ -315,7 +315,7 @@
   "plugins.maaend_adapter.script.config.action.import_native.label": "MaaEnd-Einstellungen importieren",
   "plugins.maaend_adapter.script.config.game.label": "Spielverwaltung",
   "plugins.maaend_adapter.script.config.game.controller_type.label": "Controller",
-  "plugins.maaend_adapter.script.config.game.controller_type.tip": "Am PC wird der chinesische Hypergryph-Launcher verwendet, für Android ein Emulator. Prüfe nach einem Wechsel das Spiel und das Gerät. Die Webversion wird nicht unterstützt.",
+  "plugins.maaend_adapter.script.config.game.controller_type.tip": "Auf dem PC verwendet der Hypergryph-Launcher den Vertriebskanal der verknüpften Spielinstanz. Android nutzt einen Emulator. Prüfe nach einem Wechsel das Spiel und das Gerät. Die Webversion wird nicht unterstützt.",
   "plugins.maaend_adapter.script.config.game.game_id.label": "Emulator oder Client",
   "plugins.maaend_adapter.script.config.game.game_id.tip": "Konten mit übernommener Geräteauswahl verwenden dieses Spiel. Nur passende Ziele erscheinen. Fehlende Ziele kannst du in der Spielverwaltung hinzufügen.",
   "plugins.maaend_adapter.script.config.game.device_id.label": "Instanz oder Gerät",

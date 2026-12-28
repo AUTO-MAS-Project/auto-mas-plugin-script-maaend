@@ -13,17 +13,26 @@ PC_CHANNELS = {"CN", "Bilibili", "Global", "TapTap", "Steam", "Epic"}
 ANDROID = {"ADB", "CloudADB"}
 
 
-def compatible(controller, game):
+def compatible(controller, game, device_id=None):
     if game is None:
         return False
     if controller == PC:
-        # 新版鹰角插件也能导入明日方舟。旧版未配置路径的实例仍可在设置中补全。
+        # 多游戏启动器沿用旧版终末地的稳定设备编号 client。设备名称可翻译，不能用作标识。
         path = getattr(game.info, "path", None)
-        return (
-            GameManager.game_type_key(game) == "hypergryph_launcher"
-            and game.info.type == "client"
-            and game.info.channel in PC_CHANNELS
-            and (not path or Path(path).name.casefold() == "endfield.exe")
+        if (
+            GameManager.game_type_key(game) != "hypergryph_launcher"
+            or game.info.type != "client"
+            or game.info.channel not in PC_CHANNELS
+            or (path and Path(path).name.casefold() != "endfield.exe")
+        ):
+            return False
+        if not hasattr(game.info, "arknights_path"):
+            return True
+        endfield = game.devices.get("client")
+        return bool(
+            (path or getattr(game.info, "launcher_path", None))
+            and endfield is not None
+            and (device_id is None or str(endfield.uid) == str(device_id))
         )
     return (
         controller in ANDROID
@@ -38,7 +47,7 @@ def validate_device(script, account, device):
     if entry is None:
         raise ValueError("请在账号设置中选择游戏和设备，或继承托管")
     controller = script.game_settings.controller_type
-    if not compatible(controller, entry):
+    if not compatible(controller, entry, device.device_uid):
         raise ValueError("所选设备与 MaaEnd 控制器不匹配")
 
 
@@ -49,7 +58,7 @@ def allowed(script, value, *, account=False):
     if uid == "-":
         return False
     game = config_manager.get_collection("games").get(uid)
-    # 客户端只有一个实例，账号重复选择托管的游戏没有意义；模拟器可另选实例。
+    # 同一启动器只有一台终末地设备，账号可直接继承；模拟器可另选实例。
     if (
         account
         and str(value) == str(script.game.game_id)
@@ -71,12 +80,29 @@ def _check_target(value, info: ValidationInfo):
     return value
 
 
+def _check_device(value, info: ValidationInfo):
+    entry = (info.context or {}).get("entry")
+    if value == "-" or entry is None or entry.activation_state != NodeState.ACTIVE:
+        return value
+    game_id = info.data.get("game_id")
+    script = (
+        entry.parent.parent if isinstance(entry.game, AccountGameBinding) else entry
+    )
+    if script.game_settings.controller_type == PC:
+        game = config_manager.get_collection("games").get(game_id)
+        if not compatible(PC, game, value):
+            raise ValueError("MaaEnd 只能绑定终末地设备")
+    return value
+
+
 class ScriptTarget(GameBinding):
     _check_game = field_validator("game_id")(_check_target)
+    _check_client = field_validator("device_id")(_check_device)
 
 
 class AccountTarget(AccountGameBinding):
     _check_game = field_validator("game_id")(_check_target)
+    _check_client = field_validator("device_id")(_check_device)
 
     @field_validator("device_id", mode="before")
     @classmethod

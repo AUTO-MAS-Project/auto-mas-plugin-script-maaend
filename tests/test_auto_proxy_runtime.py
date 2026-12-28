@@ -197,6 +197,71 @@ async def _build_task(
     return runner
 
 
+async def test_shared_launcher_only_offers_and_accepts_endfield(
+    tmp_path, monkeypatch, isolated_host
+):
+    from app.config import ConfigAggregateError
+
+    from auto_mas_maaend_adapter import panel_api
+    from auto_mas_maaend_adapter.config.binding import compatible
+
+    class SharedLauncher(BoundaryGame):
+        class Info(BoundaryGame.Info):
+            arknights_path: Path | None = None
+            launcher_path: Path | None = None
+
+        info: Info = Field(default_factory=Info)
+
+    games = ConfigCollection.build([SharedLauncher])
+    monkeypatch.setitem(config_manager._collections, "games", games)
+    monkeypatch.setattr(isolated_host, "GameConfig", games)
+    await games.activate()
+    uid = games.add(
+        SharedLauncher,
+        payload={
+            "info": {
+                "type": "client",
+                "path": str(tmp_path / "Endfield.exe"),
+                "arknights_path": str(tmp_path / "Arknights.exe"),
+                "launcher_path": str(tmp_path / "Launcher.exe"),
+            }
+        },
+    )
+    await games.commit()
+    game = games[uid]
+    ark = game.devices.add(
+        GameDeviceEntry, payload={"info": {"index": "arknights", "name": "明日方舟"}}
+    )
+    end = game.devices.add(
+        GameDeviceEntry, payload={"info": {"index": "client", "name": "终末地"}}
+    )
+    await game.devices.commit()
+    script = MaaEndConfig.build(
+        payload={
+            "game_settings": {"controller_type": "Win32-Front"},
+            "game": {"game_id": str(uid), "device_id": str(end)},
+        }
+    )
+    await script.activate()
+    monkeypatch.setattr(panel_api, "_script", lambda _: script)
+    monkeypatch.setattr(panel_api, "_authorize", lambda *_: None)
+    options = await panel_api.device_options(None, script.uid, uid)
+    assert [item.value for item in options.data] == [str(end)]
+    # 启动器可在托管前找回留空的客户端路径，绑定依据仍为终末地设备。
+    game.info.path = game.info.arknights_path = None
+    await game.commit()
+    options = await panel_api.device_options(None, script.uid, uid)
+    assert [item.value for item in options.data] == [str(end)]
+    with pytest.raises(ConfigAggregateError, match="终末地设备"):
+        script.game.device_id = ark
+        await script.commit()
+    assert script.game.device_id == end
+    game.devices.remove(end)
+    await game.devices.commit()
+    assert not compatible("Win32-Front", game)
+    assert not (await panel_api.device_options(None, script.uid, uid)).data
+
+
 def _write_queue(root, runner, enabled=TASK_NAMES[:-1], *, use_native=False):
     native_path = root / "config/mxu-MaaEnd.json"
     installed_config = {

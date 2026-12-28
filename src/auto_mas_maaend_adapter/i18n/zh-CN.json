@@ -315,7 +315,7 @@
   "plugins.maaend_adapter.script.config.action.import_native.label": "导入 MaaEnd 原有配置",
   "plugins.maaend_adapter.script.config.game.label": "游戏管理",
   "plugins.maaend_adapter.script.config.game.controller_type.label": "控制器",
-  "plugins.maaend_adapter.script.config.game.controller_type.tip": "电脑端使用鹰角启动器国服客户端，安卓端使用模拟器。切换后请重新确认游戏和设备，暂不支持云终末地网页端。",
+  "plugins.maaend_adapter.script.config.game.controller_type.tip": "电脑端使用鹰角启动器，渠道随绑定的游戏实例确定。安卓端使用模拟器。切换后请重新确认游戏和设备，暂不支持云终末地网页端。",
   "plugins.maaend_adapter.script.config.game.game_id.label": "模拟器 / 客户端",
   "plugins.maaend_adapter.script.config.game.game_id.tip": "供选择“继承托管设备”的账号使用。列表只显示与控制器匹配的游戏，缺少目标时请先前往游戏管理添加。",
   "plugins.maaend_adapter.script.config.game.device_id.label": "实例 / 设备",

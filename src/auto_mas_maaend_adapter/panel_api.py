@@ -69,7 +69,7 @@ async def device_options(
     request: Request, script_id: UUID, game_id: UUID, user_id: UUID | None = None
 ) -> ComboBoxOut:
     """只提供本托管或账号可选目标的实例，保留宿主绑定的原始 UUID。"""
-    from .config.binding import allowed
+    from .config.binding import allowed, compatible
 
     script = _script(script_id)
     if user_id is None:
@@ -84,6 +84,7 @@ async def device_options(
             "data": [
                 {"label": entry.info.name, "value": str(uid)}
                 for uid, entry in game.devices.items()
+                if compatible(script.game_settings.controller_type, game, uid)
             ]
         }
     )
