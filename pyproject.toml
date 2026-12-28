@@ -45,3 +45,10 @@ ignore = ["F403", "F405"]
 [tool.ruff.lint.isort]
 known-first-party = ["auto_mas_maaend_adapter"]
 known-third-party = ["app", "auto_mas_core"]
+
+# 宿主 plugin_contracts.py check 按生成原文核对服务声明和导入。
+[tool.ruff.lint.per-file-ignores]
+"src/auto_mas_maaend_adapter/api.pyi" = ["F401", "I001"]
+
+[tool.ruff.format]
+exclude = ["src/auto_mas_maaend_adapter/api.pyi"]
