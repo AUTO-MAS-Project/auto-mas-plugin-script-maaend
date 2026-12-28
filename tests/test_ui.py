@@ -87,11 +87,13 @@ async def test_built_panels_served_for_native_mount(monkeypatch, tmp_path):
             if page == "plan":
                 assert page_info.entry == "plan.js"
                 assert not page_info.components
-                assert not page_info.blueprint
+                assert not page_info.layout
             else:
                 assert page_info.entry is None
-                assert page_info.components[f"maaend_adapter:{page}"].entry == f"{page}.js"
-                assert page_info.blueprint
+                assert (
+                    page_info.components[f"maaend_adapter:{page}"].entry == f"{page}.js"
+                )
+                assert page_info.layout
             assert page_info.styles == [f"{page}.css"]
 
             js_resp = await client.get(f"{root}/{page}.js")

@@ -8,7 +8,7 @@
         "components": {
           "maaend_adapter:game": { "kind": "block", "entry": "game.js" }
         },
-        "blueprint": [
+        "layout": [
           { "use": "declarative-group", "props": { "groups": ["info", "action"] } },
           { "use": "maaend_adapter:game" },
           { "use": "declarative-group", "props": { "groups": ["execution_session", "run", "program_update"] } }
@@ -22,7 +22,7 @@
         "components": {
           "maaend_adapter:user": { "kind": "block", "entry": "user.js" }
         },
-        "blueprint": [
+        "layout": [
           { "use": "maaend_adapter:user" },
           { "use": "script-hooks" },
           { "use": "notify" }
