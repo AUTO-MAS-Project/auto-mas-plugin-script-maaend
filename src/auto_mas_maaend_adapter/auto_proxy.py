@@ -233,6 +233,29 @@ def _load_json_dict(value: object) -> dict[str, object]:
     return {}
 
 
+def daily_limit_reached(task, config, account, now: datetime) -> bool:
+    """只读判断队列当日次数，提前准备时不重置账号数据。"""
+    limit = config.run.proxy_times_limit
+    return (
+        task.is_queue_task
+        and limit > 0
+        and account.data.last_proxy_date.date() == now.date()
+        and account.data.proxy_times >= limit
+    )
+
+
+def daily_task_records(account: MaaEndUserConfig) -> dict[str, str]:
+    raw_records = _load_json_dict(account.data.period_task_records)
+    daily_records = raw_records.get("daily", {})
+    if not isinstance(daily_records, dict):
+        return {}
+    return {
+        str(task_name): str(period_key)
+        for task_name, period_key in daily_records.items()
+        if str(task_name).strip() and str(period_key).strip()
+    }
+
+
 def _load_json_list(value: object) -> list[str]:
     """读取配置中的 JSON 字符串列表。"""
 
@@ -790,13 +813,8 @@ class AutoProxyTask(AutoProxyWorker):
         await self._reset_daily_proxy_state()
 
         # 单独运行脚本是用户主动指定的一次性运行，不受单日代理次数上限约束
-        if (
-            self.task_info.is_queue_task
-            and self.script_config.run.proxy_times_limit != 0
-            and (
-                self.cur_user_config.data.proxy_times
-                >= self.script_config.run.proxy_times_limit
-            )
+        if daily_limit_reached(
+            self.task_info, self.script_config, self.cur_user_config, self._plan_run_at
         ):
             await self._skip_account("今日代理次数已达上限, 跳过该账号")
             return None
@@ -977,17 +995,6 @@ class AutoProxyTask(AutoProxyWorker):
             *_load_json_list(self.effective_task.daily_once_tasks),
         }
 
-    def _daily_task_records(self) -> dict[str, str]:
-        raw_records = _load_json_dict(self.cur_user_config.data.period_task_records)
-        daily_records = raw_records.get("daily", {})
-        if not isinstance(daily_records, dict):
-            return {}
-        return {
-            str(task_name): str(period_key)
-            for task_name, period_key in daily_records.items()
-            if str(task_name).strip() and str(period_key).strip()
-        }
-
     def _daily_once_task_done(self, task_name: object) -> bool:
         """判断任务是否已在当天正常完成。"""
 
@@ -995,7 +1002,7 @@ class AutoProxyTask(AutoProxyWorker):
         selected_tasks = self._daily_once_task_names()
         if name not in selected_tasks:
             return False
-        return self._daily_task_records().get(name) == self.curdate
+        return daily_task_records(self.cur_user_config).get(name) == self.curdate
 
     def _quick_sanity_task_enabled(self, task_name: str) -> bool:
         """分别读取协议空间与基质开关，轮换计划只影响对应任务。"""
@@ -1024,7 +1031,7 @@ class AutoProxyTask(AutoProxyWorker):
             return
 
         records_data = _load_json_dict(self.cur_user_config.data.period_task_records)
-        records = self._daily_task_records()
+        records = daily_task_records(self.cur_user_config)
         changed = False
         for task_name in completed_task_names:
             keys = {str(task_name)}

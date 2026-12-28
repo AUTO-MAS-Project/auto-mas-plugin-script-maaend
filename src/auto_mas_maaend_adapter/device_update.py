@@ -53,16 +53,3 @@ class DeviceUpdates:
         self.results[key] = error
         await script.append_log(f"{info.name}：{message}\n")
         return error
-
-
-def prefetch_device(config):
-    """只向宿主请求默认 PC 设备。安卓与脚本程序的预下载流程保持不变。"""
-    if config.game_settings.controller_type != PC or config.game.unavailable_reason:
-        return None
-
-    async def prepare(script, device):
-        updates = DeviceUpdates()
-        await updates.ensure(script, device)
-        return updates
-
-    return prepare

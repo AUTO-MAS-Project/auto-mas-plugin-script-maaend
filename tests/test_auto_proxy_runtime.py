@@ -1296,7 +1296,13 @@ async def test_all_users_in_maintenance_leave_installation_untouched(
         expander.GameMaintenance, "get_active", AsyncMock(return_value=window)
     )
 
+    runner.device.control.can_update_game = lambda uid: True
+    runner.device.control.update_game = AsyncMock(return_value="ready")
+    assert (
+        await runner.prefetch_device(runner.script_info, runner.script_config) is None
+    )
     await asyncio.wait_for(runner.run(), timeout=5)
+    runner.device.control.update_game.assert_not_awaited()
 
     assert runner.script_info.status == "跳过"
     maintained, expired = runner.script_info.user_list
@@ -1826,8 +1832,6 @@ async def test_default_update_failure_only_blocks_matching_accounts(
     from app.core import GameManager
     from app.task import user_expander
 
-    from auto_mas_maaend_adapter.device_update import prefetch_device
-
     account = {"Info": {"IfQuickConfig": False}}
     runner = await _build_task(installation, [account] * 3)
     _write_queue(installation, runner, ("ProtocolSpace",))
@@ -1846,9 +1850,9 @@ async def test_default_update_failure_only_blocks_matching_accounts(
     independent.control.can_update_game = lambda uid: True
     runner.device.control.update_game = parent_update
     independent.control.update_game = AsyncMock(return_value="ready")
-    runner.device_preparation = await prefetch_device(runner.script_config)(
-        runner.script_info, runner.device
-    )
+    prepare = await runner.prefetch_device(runner.script_info, runner.script_config)
+    assert prepare is not None
+    runner.device_preparation = await prepare(runner.device)
     await asyncio.wait_for(runner.run(), timeout=8)
     assert [u.status for u in runner.script_info.user_list] == ["异常", "完成", "异常"]
     parent_update.assert_awaited_once_with(
@@ -1858,6 +1862,86 @@ async def test_default_update_failure_only_blocks_matching_accounts(
         independent.device_uid, ticket=independent.ticket
     )
     assert len(runtime.launches) == 1
+
+
+@pytest.mark.parametrize("case", ["limit", "yesterday", "direct", "daily", "rebound"])
+async def test_prefetch_respects_daily_admission_before_borrowing_device(
+    installation, runtime, monkeypatch, case
+):
+    runner = await _build_task(installation, [{}])
+    config, script = runner.script_config, runner.script_info
+    account = runner.resolve_user(script.user_list[0])
+    now = datetime.now(tz=UTC4)
+    monkeypatch.setattr(
+        TaskItem, "is_queue_task", property(lambda task: case != "direct")
+    )
+    config.run.proxy_times_limit = 1
+    account.data.proxy_times = 0 if case in {"daily", "rebound"} else 1
+    account.data.last_proxy_date = now - timedelta(days=int(case == "yesterday"))
+    if case == "daily":
+        account.info.if_quick_config = True
+        account.data.period_task_records = json.dumps(
+            {"daily": {"ProtocolSpace": now.date().isoformat()}}
+        )
+    await config.commit()
+    await account.commit()
+    before = account.data.model_dump()
+    prepare = await runner.prefetch_device(script, config)
+    assert (prepare is None) == (case in {"limit", "daily"})
+    assert account.data.model_dump() == before
+    if case == "rebound":
+        independent = await _independent_device(installation)
+        account.game.game_id = independent.control.config.uid
+        account.game.device_id = independent.device_uid
+        await account.commit()
+        runner.device.control.can_update_game = lambda uid: True
+        runner.device.control.update_game = AsyncMock(return_value="ready")
+        await prepare(runner.device)
+        runner.device.control.update_game.assert_not_awaited()
+
+
+async def test_only_independent_account_skips_default_update(
+    installation, runtime, monkeypatch
+):
+    from app.core import GameManager
+    from app.task import user_expander
+
+    account = {"Info": {"IfQuickConfig": False}}
+    runner = await _build_task(installation, [account])
+    # 托管中另有继承默认设备的账号，但未进入本次计划。
+    runner.script_config.users.add(
+        MaaEndUserConfig, payload={**account, "game": {"game_id": "@parent"}}
+    )
+    await runner.script_config.users.commit()
+    _write_queue(installation, runner, ("ProtocolSpace",))
+    independent = await _independent_device(installation)
+    independent.control.config.info.channel = "Bilibili"
+    await independent.control.config.commit()
+    selected = runner.resolve_user(runner.script_info.user_list[0])
+    selected.game.game_id = independent.control.config.uid
+    selected.game.device_id = independent.device_uid
+    await selected.commit()
+    monkeypatch.setattr(
+        user_expander,
+        "acquire_configured_device",
+        AsyncMock(return_value=(independent.ticket, independent)),
+    )
+    monkeypatch.setattr(GameManager, "unsubscribe", AsyncMock())
+    for device in (runner.device, independent):
+        device.control.can_update_game = lambda uid: True
+        device.control.update_game = AsyncMock(return_value="ready")
+
+    assert (
+        await runner.prefetch_device(runner.script_info, runner.script_config) is None
+    )
+    await asyncio.wait_for(runner.run(), timeout=8)
+    runner.device.control.update_game.assert_not_awaited()
+    independent.control.update_game.assert_awaited_once_with(
+        independent.device_uid, ticket=independent.ticket
+    )
+    assert (
+        runner.script_info.user_list[0].status == "完成" and len(runtime.launches) == 1
+    )
 
 
 async def test_android_failed_handoff_restarts_instance(

@@ -117,7 +117,7 @@ async def test_pc_launch_uses_bound_game_channel(pc_worker, channel):
 async def test_update_result_is_scoped_to_bound_device(pc_worker):
     from copy import copy
 
-    from auto_mas_maaend_adapter.device_update import prefetch_device
+    from auto_mas_maaend_adapter.device_update import DeviceUpdates
 
     worker = pc_worker
     script = SimpleNamespace(append_log=AsyncMock())
@@ -125,7 +125,8 @@ async def test_update_result_is_scoped_to_bound_device(pc_worker):
     update = AsyncMock(side_effect=TimeoutError("补丁校验超时"))
     device.control.can_update_game = lambda uid: True
     device.control.update_game = update
-    prepared = await prefetch_device(worker.script_config)(script, device)
+    prepared = DeviceUpdates()
+    await prepared.ensure(script, device)
     # L2 重新订阅后使用新票据，同一设备复用已失败的结论。
     original = device.ticket
     device.ticket = object()

@@ -41,7 +41,6 @@ from fastapi import APIRouter
 
 from .config import MaaEndConfig, MaaEndPlanConfig, MaaEndUserConfig
 from .config_service import MaaEndConfigService
-from .device_update import prefetch_device
 from .expander import MaaEndExpander
 from .panel_api import PLUGIN_ID
 from .panel_api import router as panel_router
@@ -118,7 +117,7 @@ class Plugin(ScriptAdapterPlugin):
         activity_game="endfield",
         # 旧 SDK 没有设备预处理阶段，仍在正式取得设备后补做。
         **(
-            {"device_prefetch": prefetch_device}
+            {"device_prefetch": MaaEndExpander.prefetch_device}
             if hasattr(ScriptTypeDecl, "device_prefetch")
             else {}
         ),

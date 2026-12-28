@@ -53,6 +53,7 @@ from auto_mas_core.host.utils import (
     BASE_SOURCE_LABELS,
     LOG_TYPE_ERROR,
     TASK_MODE_ZH,
+    UTC4,
     get_logger,
     log_box,
 )
@@ -182,6 +183,74 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             )
         ]
 
+    def _uses_default_device(self, account: MaaEndUserConfig) -> bool:
+        binding = account.game
+        default = self.script_config.game
+        return not binding.unavailable_reason and (
+            binding.game_id == "@parent"
+            or (
+                str(binding.game_id) == str(default.game_id)
+                and str(binding.device_id) == str(default.device_id)
+            )
+        )
+
+    @classmethod
+    async def prefetch_device(cls, script, config):
+        """仅为本轮可运行且使用默认 PC 设备的账号申请临时订阅。"""
+        from .auto_proxy import daily_limit_reached, daily_task_records
+        from .config.binding import PC, compatible
+
+        default = config.game
+        if (
+            config.game_settings.controller_type != PC
+            or default.unavailable_reason
+            or default.game_id == "-"
+            or default.device_id == "-"
+            or not compatible(
+                PC,
+                config_manager.get_collection("games").get(default.game_id),
+                default.device_id,
+            )
+        ):
+            return None
+        runner = cls(script, config)
+
+        def eligible(user, account):
+            now = datetime.now(tz=UTC4)
+            return (
+                isinstance(account, MaaEndUserConfig)
+                and runner.resolve_user(user) is account
+                and runner.can_run_user(account)
+                and runner._uses_default_device(account)
+                and not daily_limit_reached(runner.task_info, config, account, now)
+                # 已有当天的每日任务记录时，交给账号结合实际计划判断还有没有任务。
+                and not (
+                    account.info.if_quick_config
+                    and now.date().isoformat() in daily_task_records(account).values()
+                )
+            )
+
+        for user in script.users.values():
+            account = runner.resolve_user(user)
+            if eligible(user, account):
+                break
+        else:
+            return None
+
+        # 同一默认设备只有一个渠道。这里只读准入，不提前结算账号或发送维护通知。
+        if await runner._maintenance_window(account) is not None or not eligible(
+            user, account
+        ):
+            return None
+
+        async def prepare(device):
+            # 等待设备时账号仍可被禁用、删除或改绑，不能继续更新旧设备。
+            if eligible(user, account):
+                await runner.device_updates.ensure(script, device)
+            return runner.device_updates
+
+        return prepare
+
     @classmethod
     async def prepare_execution_session(cls, script, config) -> None:
         """在主端托管锁内完成分身所需的程序更新；配置和下载授权不下发。"""
@@ -304,10 +373,10 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
     async def _prepare_dispatch_device(self, user: TaskUserItem) -> bool:
         # 账号显式选中了托管正持有的实例时直接复用，重复订阅会与自己冲突。
         if self._user_config is not None and self.device is not None:
-            binding = self._user_config.game
-            selected = (str(binding.game_id), str(binding.device_id))
-            held = (str(self.script_config.game.game_id), str(self.device.device_uid))
-            if selected == held:
+            if (
+                self._user_config.game.game_id != "@parent"
+                and self._uses_default_device(self._user_config)
+            ):
                 if self._user_device is not self.device:
                     await self._finish_dispatch_device()
                     self._user_device = self.device
@@ -511,19 +580,10 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         return None
 
     async def prepare(self) -> None:
-        """复核当前桌面的默认设备，再快照归档原生配置。"""
-        from .config.binding import PC
-
-        if (
-            self.task_info.mode == TaskMode.AUTO_PROXY
-            and self.script_config.game_settings.controller_type == PC
-            and self.device is not None
-        ):
-            prepared = getattr(self, "device_preparation", None)
-            if isinstance(prepared, DeviceUpdates):
-                self.device_updates = prepared
-            # 分身只在目标桌面执行。失败保留给使用该设备的账号，不中止 L3。
-            await self.device_updates.ensure(self.script_info, self.device)
+        """接收本轮预更新结果，缺少的设备由准入后的账号按实际绑定补做。"""
+        prepared = getattr(self, "device_preparation", None)
+        if isinstance(prepared, DeviceUpdates):
+            self.device_updates = prepared
 
         # 与旧实现一致：开始时间在检查通过、进入准备阶段时取，不把等锁与检查算进去。
         self.begin_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
