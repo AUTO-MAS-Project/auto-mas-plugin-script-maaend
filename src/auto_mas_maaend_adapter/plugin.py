@@ -115,7 +115,7 @@ class Plugin(ScriptAdapterPlugin):
         execution_session_check=execution_session_check,
         execution_session_prepare=MaaEndExpander.prepare_execution_session,
         activity_game="endfield",
-        # 旧 SDK 没有设备预处理阶段，仍在正式取得设备后补做。
+        # 旧 SDK 仍需能导入声明，以便启用前明确提示升级。
         **(
             {"device_prefetch": MaaEndExpander.prefetch_device}
             if hasattr(ScriptTypeDecl, "device_prefetch")
@@ -125,6 +125,11 @@ class Plugin(ScriptAdapterPlugin):
 
     async def pre_enable(self) -> None:
         """绑定托管和账号使用的配置集合，准备项目选项服务。"""
+        # 旧宿主只会清理原生 game，删除后同号重建设备会让原账号误连新实例。
+        if not hasattr(ScriptEntry, "stored_game_bindings"):
+            raise RuntimeError(
+                "当前 AUTO-MAS 无法安全清理已删除的游戏设备绑定，请先更新宿主再启用 MaaEnd 托管插件"
+            )
         # 拆出前后共用同一个类型名：宿主仍内置 MaaEnd 时拒绝启用，避免两套同名类型并存。
         builtin = Config.ScriptConfig.entry_types.get("MaaEndConfig")
         if builtin is not None and builtin.__module__.startswith("app."):

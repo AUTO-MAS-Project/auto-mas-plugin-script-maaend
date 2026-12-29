@@ -339,38 +339,45 @@ async def test_bound_game_options_and_save_follow_controller(
     )
     monkeypatch.setattr(GameManager, "game_type_key", lambda game: game.info.name)
 
+    def group(entry):
+        return (
+            "selection"
+            if entry is user or script.game_settings.controller_type == "Win32-Front"
+            else "game"
+        )
+
     def options(entry):
         field = next(
-            item for item in entry.ui.hints["game"] if item["field"] == "game_id"
+            item for item in entry.ui.hints[group(entry)] if item["field"] == "game_id"
         )
         return {item["value"] for item in field["options"]}
 
     async def select(entry, target):
-        await entry.update(entry.validate_update({"game": {"game_id": str(target)}}))
+        await entry.update(
+            entry.validate_update({group(entry): {"game_id": str(target)}})
+        )
 
-    assert options(script) == {str(launcher)}
-    assert options(user) == {str(launcher)}
+    assert options(script) == {"-", str(launcher)}
+    assert options(user) == {"-", "@parent", str(launcher)}
     for entry in (script, user):
         with pytest.raises(ConfigAggregateError, match="控制器不匹配"):
             await select(entry, win)
         assert entry.game.game_id == "-"
     await select(user, launcher)
     await select(script, launcher)
-    assert user.game.game_id == "@parent"
-    assert options(user) == {"@parent"}
-    with pytest.raises(ConfigAggregateError, match="控制器不匹配"):
-        await select(user, launcher)
+    assert user.selection.game_id == user.game.game_id == launcher
+    assert script.game.game_id == "-"
+    assert options(user) == {"-", "@parent", str(launcher)}
     await select(user, "@parent")
-    assert user.game.expect is None
-    assert script.game.expect["resolution"]["width"] == 1280
+    assert user.selection.game_id == "@parent" and user.game.game_id == launcher
+    assert user.game.expect["resolution"]["width"] == 1280
     await script.update(
         script.validate_update({"game_settings": {"controller_type": "ADB"}})
     )
     assert script.game.game_id == "-"
-    assert options(user) == {str(emulator)}
+    assert options(user) == {"-", "@parent", str(emulator)}
     await select(script, emulator)
-    # 模拟器可另选实例，因此账号仍能选托管的同一模拟器。
-    assert options(user) == {"@parent", str(emulator)}
+    assert options(user) == {"-", "@parent", str(emulator)}
     assert script.game.expect is None
     await script.update(
         script.validate_update({"Run": {"account_transition_method": "ExitEmulator"}})
@@ -445,25 +452,9 @@ async def test_game_settings_merge_without_replacing_binding_or_new_values():
     assert current["game_settings"]["set_resolution"] is False
 
 
-@pytest.mark.parametrize(
-    ("device", "reason", "inherited"),
-    [
-        ("A", "", True),
-        ("-", "", True),
-        ("B", "", False),
-        ("A", "原设备不可用", False),
-    ],
-)
-def test_migration_inherits_only_the_same_instance(device, reason, inherited):
-    binding = {"game_id": "game", "device_id": device, "unavailable_reason": reason}
-    normalized = MaaEndConfig.normalize_payload(
-        {
-            "game": {"game_id": "game", "device_id": "A"},
-            "users": {"data": {"user": {"game": dict(binding)}}},
-        }
-    )
-    migrated = normalized["users"]["data"]["user"]["game"]
-    if inherited:
-        assert (migrated["game_id"], migrated["device_id"]) == ("@parent", "-")
-    else:
-        assert migrated == binding
+@pytest.mark.parametrize("device", ["A", "-", "B"])
+def test_migration_preserves_explicit_selection_even_if_it_matches(device):
+    binding = {"game_id": "game", "device_id": device, "unavailable_reason": ""}
+    normalized = MaaEndUserConfig.normalize_payload({"game": dict(binding)})
+    assert normalized["selection"] == binding
+    assert "game" not in normalized

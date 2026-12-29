@@ -45,7 +45,7 @@ from auto_mas_core.host.config_types import (
 from auto_mas_core.host.models_config_shared import none_as
 from pydantic import Field, model_validator
 
-from .binding import ScriptTarget
+from .binding import PC, DeviceChoice, ScriptTarget, normalize_choice
 from .user import MaaEndUserConfig
 
 MaaEndInstallPath = Annotated[
@@ -55,10 +55,11 @@ MaaEndInstallPath = Annotated[
 
 
 class MaaEndConfig(ScriptEntry):
-    # 原生 game 专用于目标绑定，专项字段单独保存。只在游戏管理区块合并展示。
+    game_binding_groups: ClassVar[tuple[str, ...]] = ("game", "selection")
+    # PC 默认设备只用于解析账号目标，原生 game 保留给安卓托管。
     ui_blocks = (
         DeclarativeBlock(("info", "action")),
-        PluginBlock("game", ("game_settings", "game")),
+        PluginBlock("game", ("game_settings", "game", "selection")),
         DeclarativeBlock(("execution_session", "run", "program_update")),
     )
 
@@ -86,16 +87,34 @@ class MaaEndConfig(ScriptEntry):
             ui(span=6, show_when={"game_settings.controller_type": ["Win32-Front"]}),
         ] = Field(default="Unchanged", description="启动时的自动 HDR")
 
-    game: ScriptTarget = Field(default_factory=ScriptTarget)
+    game: Annotated[
+        ScriptTarget, ui(visibility=lambda entry: entry._native_visibility())
+    ] = Field(default_factory=ScriptTarget)
+    selection: Annotated[
+        DeviceChoice, ui(visibility=lambda entry: entry._pc_visibility())
+    ] = Field(default_factory=DeviceChoice)
     game_settings: GameFields = Field(default_factory=GameFields)
 
     @ui_visibility("game_settings.controller_type")
     def _controller_visibility(self) -> UiVisibility:
         return UiVisibility.SHOW if self.info.path else UiVisibility.DISABLE
 
-    @ui_visibility("game.game_id")
+    def _pc_visibility(self) -> UiVisibility:
+        return (
+            UiVisibility.SHOW
+            if self.game_settings.controller_type == PC
+            else UiVisibility.HIDE
+        )
+
+    def _native_visibility(self) -> UiVisibility:
+        return (
+            UiVisibility.HIDE
+            if self.game_settings.controller_type == PC
+            else self._game_visibility()
+        )
+
     def _game_visibility(self) -> UiVisibility:
-        from .binding import ANDROID, PC
+        from .binding import ANDROID
 
         return (
             UiVisibility.SHOW
@@ -127,6 +146,7 @@ class MaaEndConfig(ScriptEntry):
         order = (
             "info",
             "game_settings",
+            "selection",
             "game",
             "execution_session",
             "run",
@@ -303,21 +323,9 @@ class MaaEndConfig(ScriptEntry):
                 method = legacy.get("TaskTransitionMethod")
                 if method in ("NoAction", "ExitGame"):
                     values.setdefault("account_transition_method", method)
-        game = data.get("game") or {}
-        target = game.get("game_id")
-        if target and target != "-":
-            for user in ((data.get("users") or {}).get("data") or {}).values():
-                binding = user.get("game") or {}
-                # 同一模拟器下的不同实例是账号自己的选择，只归并到同一实例的绑定。
-                if (
-                    str(binding.get("game_id")) == str(target)
-                    and str(binding.get("device_id") or "-")
-                    in ("-", str(game.get("device_id") or "-"))
-                    and not binding.get("unavailable_reason")
-                ):
-                    binding.update(
-                        game_id="@parent", device_id="-", unavailable_reason=""
-                    )
+        if data.get("game_settings", {}).get("controller_type") == PC:
+            legacy = data.pop("game", {})
+            data.setdefault("selection", legacy)
         run_data = data.get("run") or {}
         if (
             run_data.get("account_transition_method") == "ExitEmulator"
@@ -335,22 +343,6 @@ class MaaEndConfig(ScriptEntry):
     users: ConfigCollection[MaaEndUserConfig] = collection(MaaEndUserConfig)
 
 
-@MaaEndConfig.connect(phase="runtime", group="game", field="game_id")
-async def inherit_matching_game(sender, event):
-    """托管改绑后避免账号对同一目标重复申请。"""
-    if sender.game.game_id == "-":
-        return
-    for user in sender.users.values():
-        if user.game.game_id == sender.game.game_id and str(user.game.device_id) in (
-            "-",
-            str(sender.game.device_id),
-        ):
-            user.game.game_id = "@parent"
-            user.game.device_id = "-"
-            user.game.unavailable_reason = ""
-            await user.commit()
-
-
 @MaaEndConfig.connect(phase="runtime", group="game_settings", field="controller_type")
 async def reset_controller_options(sender, event):
     from .binding import ANDROID, allowed
@@ -361,8 +353,21 @@ async def reset_controller_options(sender, event):
     ):
         sender.run.account_transition_method = "ExitGame"
         await sender.commit()
-    for owner in [sender, *sender.users.values()]:
-        if not allowed(sender, owner.game.game_id):
-            owner.game.game_id = "-"
-            owner.game.device_id = "-"
+    if (
+        not allowed(sender, sender.game.game_id)
+        or sender.game_settings.controller_type == PC
+    ):
+        sender.game.game_id = "-"
+        sender.game.device_id = "-"
+        await sender.commit()
+    for owner in sender.users.values():
+        if not allowed(sender, owner.selection.game_id, account=True):
+            owner.selection.game_id = "-"
+            owner.selection.device_id = "-"
             await owner.commit()
+
+
+for _field in ("game_id", "device_id"):
+    MaaEndConfig.connect(
+        normalize_choice, phase="runtime", group="selection", field=_field
+    )

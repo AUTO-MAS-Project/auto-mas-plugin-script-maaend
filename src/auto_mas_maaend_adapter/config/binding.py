@@ -1,12 +1,20 @@
 """从已登记的游戏目标收窄本专项可使用的控制器。"""
 
 from pathlib import Path
+from typing import Annotated, Literal
+from uuid import UUID
 
-from auto_mas_core import AccountGameBinding, GameBinding, config_manager
-from auto_mas_core.host.config import NodeState
+from auto_mas_core import (
+    AccountGameBinding,
+    GameBinding,
+    UiVisibility,
+    config_manager,
+    ui,
+)
+from auto_mas_core.host.config import ConfigGroup, NodeState, Virtual
 from auto_mas_core.host.core import GameManager
 from maafw_interface.host.device_state import bound_game
-from pydantic import ValidationInfo, field_validator
+from pydantic import Field, ValidationInfo, field_validator
 
 PC = "Win32-Front"
 PC_CHANNELS = {"CN", "Bilibili", "Global", "TapTap", "Steam", "Epic"}
@@ -51,82 +59,147 @@ def validate_device(script, account, device):
         raise ValueError("所选设备与 MaaEnd 控制器不匹配")
 
 
+def default_binding(script):
+    return (
+        script.selection if script.game_settings.controller_type == PC else script.game
+    )
+
+
 def allowed(script, value, *, account=False):
     if value == "-":
         return True
-    uid = script.game.game_id if value == "@parent" else value
-    if uid == "-":
-        return False
-    game = config_manager.get_collection("games").get(uid)
-    # 同一启动器只有一台终末地设备，账号可直接继承；模拟器可另选实例。
-    if (
-        account
-        and str(value) == str(script.game.game_id)
-        and (game is None or game.info.type != "emulator")
-    ):
-        return False
+    if value == "@parent":
+        return account
+    game = config_manager.get_collection("games").get(value)
     return compatible(script.game_settings.controller_type, game)
 
 
 def _check_target(value, info: ValidationInfo):
-    # 旧数据加载时保留原选择，避免错误绑定被当成原生启动。
     entry = (info.context or {}).get("entry")
     if entry is not None and entry.activation_state == NodeState.ACTIVE:
-        script = (
-            entry.parent.parent if isinstance(entry.game, AccountGameBinding) else entry
-        )
-        if not allowed(script, value, account=entry is not script):
+        account = isinstance(entry.game, AccountGameBinding)
+        script = entry.parent.parent if account else entry
+        if not allowed(script, value, account=account):
             raise ValueError("所选游戏设备与 MaaEnd 控制器不匹配，请重新选择")
     return value
 
 
-def _check_device(value, info: ValidationInfo):
-    entry = (info.context or {}).get("entry")
-    if value == "-" or entry is None or entry.activation_state != NodeState.ACTIVE:
-        return value
-    game_id = info.data.get("game_id")
-    script = (
-        entry.parent.parent if isinstance(entry.game, AccountGameBinding) else entry
-    )
-    if script.game_settings.controller_type == PC:
-        game = config_manager.get_collection("games").get(game_id)
-        if not compatible(PC, game, value):
-            raise ValueError("MaaEnd 只能绑定终末地设备")
-    return value
-
-
 class ScriptTarget(GameBinding):
+    """安卓模式继续由宿主 L2 订阅。"""
+
     _check_game = field_validator("game_id")(_check_target)
-    _check_client = field_validator("device_id")(_check_device)
+
+
+class DeviceChoice(ConfigGroup):
+    """保存用户选择。分身取得设备授权之前，游戏集合尚未挂载，不能用 ref 重置 ID。"""
+
+    game_id: UUID | Literal["-", "@parent"] = Field(default="-", description="游戏目标")
+    device_id: UUID | Literal["-"] = Field(default="-", description="实例 / 设备")
+    unavailable_reason: Annotated[
+        str,
+        ui(
+            visibility=lambda entry: (
+                UiVisibility.DISABLE
+                if entry.selection.unavailable_reason
+                else UiVisibility.HIDE
+            )
+        ),
+    ] = ""
+
+    _check_game = field_validator("game_id")(_check_target)
+
+    @field_validator("device_id")
+    @classmethod
+    def _check_device(cls, value, info: ValidationInfo):
+        uid = info.data.get("game_id")
+        if uid in ("-", "@parent"):
+            return "-"
+        entry = (info.context or {}).get("entry")
+        if value == "-" or entry is None or entry.activation_state != NodeState.ACTIVE:
+            return value
+        script = (
+            entry.parent.parent if isinstance(entry.game, AccountGameBinding) else entry
+        )
+        game = config_manager.get_collection("games").get(uid)
+        if game is None or value not in game.devices:
+            raise ValueError("设备不属于所选游戏目标")
+        if not compatible(script.game_settings.controller_type, game, value):
+            raise ValueError("MaaEnd 只能绑定终末地设备")
+        return value
 
 
 class AccountTarget(AccountGameBinding):
-    _check_game = field_validator("game_id")(_check_target)
-    _check_client = field_validator("device_id")(_check_device)
+    """宿主只读投影。真实选择由 DeviceChoice 持久化。"""
 
-    @field_validator("device_id", mode="before")
-    @classmethod
-    def _inherit_device(cls, value, info: ValidationInfo):
-        # 继承是整个目标，不能把上一个独立实例一起带到托管上。
-        return "-" if info.data.get("game_id") == "@parent" else value
+    game_id: Virtual[UUID | Literal["-", "@parent"]] = None
+    device_id: Virtual[UUID | Literal["-"]] = None
+    unavailable_reason: Virtual[str] = None
 
 
-def filter_games(hints, script, *, account=False):
+async def normalize_choice(sender, event):
+    """差量切换目标时剔除旧设备。删除事件写入的原因保留到重新选择。"""
+    choice = sender.selection
+    changed = False
+    if event.field == "game_id" and choice.device_id != "-":
+        game = (
+            config_manager.get_collection("games").get(choice.game_id)
+            if choice.game_id not in ("-", "@parent")
+            else None
+        )
+        if game is None or choice.device_id not in game.devices:
+            choice.device_id = "-"
+            changed = True
+    if choice.unavailable_reason and (
+        event.field == "game_id" or choice.device_id != "-"
+    ):
+        choice.unavailable_reason = ""
+        changed = True
+    if changed:
+        await sender.commit()
+
+
+def filter_games(hints, script, *, user=None):
+    account = user is not None
     if not script:
         return hints
-    for hint in hints.get("game", ()):
+    controller = script.game_settings.controller_type
+    custom = account or controller == PC
+    if custom:
+        hints.pop("game", None)
+    group = "selection" if custom else "game"
+    games = config_manager.get_collection("games")
+    selected = user.selection if account else default_binding(script)
+    for hint in hints.get(group, ()):
         if hint["field"] == "device_id":
-            # 由插件游戏区块按草稿目标加载，继承标记不传给宿主设备接口。
             hint.pop("endpoint", None)
             hint.pop("deps", None)
+            hint["component"] = "select"
+            # 声明式回退也只列当前控制器可用的设备，自定义面板再按草稿目标刷新。
+            game = (
+                games.get(selected.game_id)
+                if selected.game_id not in ("-", "@parent")
+                else None
+            )
+            hint["options"] = (
+                [
+                    {"value": str(uid), "label": device.info.name}
+                    for uid, device in game.devices.items()
+                    if compatible(controller, game, uid)
+                ]
+                if game is not None and hasattr(game, "devices")
+                else []
+            )
         if hint["field"] != "game_id":
             continue
-        hint["options"] = [
-            option
-            for option in hint.get("options", ())
-            if option["value"] != "-"
-            and allowed(script, option["value"], account=account)
-        ]
+        options = [{"value": "-"}]
+        if account:
+            options.append({"value": "@parent"})
+        options.extend(
+            {"value": str(uid), "label": game.info.name}
+            for uid, game in games.items()
+            if compatible(controller, game)
+        )
+        hint.update(component="select", options=options)
     return hints
 
 

@@ -69,7 +69,13 @@ from pydantic import Field, PrivateAttr, model_validator
 from pydantic.alias_generators import to_snake
 
 from ..resource_loader import CLOUD_WEB_CONTROLLER
-from .binding import PC, AccountTarget
+from .binding import (
+    PC,
+    AccountTarget,
+    DeviceChoice,
+    default_binding,
+    normalize_choice,
+)
 from .plan import MaaEndPlanConfig
 
 _LEGACY_SANITY_TASK_TYPES = (
@@ -159,10 +165,37 @@ def _tag_remained_days(config: Any) -> dict:
 
 
 class MaaEndUserConfig(UserEntry):
+    game_binding_groups: ClassVar[tuple[str, ...]] = ("selection",)
     ui_blocks = (
-        PluginBlock("user", ("info", "game", "task", "action")),
+        PluginBlock("user", ("info", "selection", "task", "action")),
         DeclarativeBlock(("notify",)),
     )
+
+    selection: Annotated[
+        DeviceChoice, ui(visibility=lambda entry: entry._game_visibility())
+    ] = Field(default_factory=DeviceChoice)
+
+    def _effective_binding(self):
+        script = self.parent.parent if self.parent is not None else None
+        if (
+            script is not None
+            and script.game_settings.controller_type == PC
+            and self.selection.game_id == "@parent"
+        ):
+            return script.selection
+        return self.selection
+
+    @virtual_field("game.game_id")
+    def _resolved_game(self):
+        return self._effective_binding().game_id
+
+    @virtual_field("game.device_id")
+    def _resolved_device(self):
+        return self._effective_binding().device_id
+
+    @virtual_field("game.unavailable_reason")
+    def _resolved_reason(self):
+        return self._effective_binding().unavailable_reason
 
     @ui_visibility("game.device_id")
     def _inherited_device_visibility(self) -> UiVisibility:
@@ -563,7 +596,7 @@ class MaaEndUserConfig(UserEntry):
         from .binding import filter_games
 
         return filter_games(
-            hints, self.parent.parent if self.parent is not None else None, account=True
+            hints, self.parent.parent if self.parent is not None else None, user=self
         )
 
     def get_effective_day_overrides(
@@ -678,6 +711,8 @@ class MaaEndUserConfig(UserEntry):
     @classmethod
     def normalize_payload(cls, data):
         data = migrate_maaend_sanity_tasks(deepcopy(data))
+        if "game" in data:
+            data.setdefault("selection", data.pop("game"))
         info_data = data.get("Info")
         if isinstance(info_data, dict):
             legacy_base = str(info_data.get("Mode") or "")
@@ -705,8 +740,17 @@ class MaaEndUserConfig(UserEntry):
 
     async def _activate_from_payload(self, payload, *, regenerate_uuids=False):
         """先迁移历史载荷，再交给配置框架激活节点与嵌套集合。"""
+        data = type(self).normalize_payload(payload)
+        script = self.parent.parent if self.parent is not None else None
+        # 仅对新建且未指明选择的账号沿用宿主默认继承。显式的“-”也必须保留。
+        if (
+            "selection" not in data
+            and script is not None
+            and default_binding(script).game_id != "-"
+        ):
+            data["selection"] = {"game_id": "@parent"}
         await super()._activate_from_payload(
-            type(self)._prepare_input(type(self).normalize_payload(payload)),
+            type(self)._prepare_input(data),
             regenerate_uuids=regenerate_uuids,
         )
 
@@ -731,3 +775,9 @@ class MaaEndUserConfig(UserEntry):
             return str(script.info.path / "config") if script.info.path else ""
         owner = self.uid if self.info.mode == "independent" else "Default"
         return str(Config.data_path / str(script.uid) / str(owner) / "ConfigFile")
+
+
+for _field in ("game_id", "device_id"):
+    MaaEndUserConfig.connect(
+        normalize_choice, phase="runtime", group="selection", field=_field
+    )

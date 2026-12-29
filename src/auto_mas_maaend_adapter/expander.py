@@ -185,7 +185,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
 
     def _uses_default_device(self, account: MaaEndUserConfig) -> bool:
         binding = account.game
-        default = self.script_config.game
+        default = self.script_config.selection
         return not binding.unavailable_reason and (
             binding.game_id == "@parent"
             or (
@@ -200,9 +200,10 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         from .auto_proxy import daily_limit_reached, daily_task_records
         from .config.binding import PC, compatible
 
-        default = config.game
+        default = config.selection
         if (
             config.game_settings.controller_type != PC
+            or config.info.path is None
             or default.unavailable_reason
             or default.game_id == "-"
             or default.device_id == "-"
@@ -249,7 +250,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
                 await runner.device_updates.ensure(script, device)
             return runner.device_updates
 
-        return prepare
+        return account, prepare
 
     @classmethod
     async def prepare_execution_session(cls, script, config) -> None:
@@ -370,19 +371,6 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         # 账号通过维护、每日限制和配置检查后再换设备，不能让跳过项打断交接。
         await self._run_locked_user(user, None)
 
-    async def _prepare_dispatch_device(self, user: TaskUserItem) -> bool:
-        # 账号显式选中了托管正持有的实例时直接复用，重复订阅会与自己冲突。
-        if self._user_config is not None and self.device is not None:
-            if (
-                self._user_config.game.game_id != "@parent"
-                and self._uses_default_device(self._user_config)
-            ):
-                if self._user_device is not self.device:
-                    await self._finish_dispatch_device()
-                    self._user_device = self.device
-                return True
-        return await super()._prepare_dispatch_device(user)
-
     async def bind_worker_device(self, worker) -> str | None:
         """完成派发前最后的设备申请和维护检查，返回已经登记的跳过原因。"""
         if worker.user_config is not self._user_config:
@@ -477,9 +465,11 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
 
     def _check_game_binding(self) -> str | None:
         script_config = self.script_config
-        from .config.binding import compatible
+        from .config.binding import PC, compatible, default_binding
 
-        binding = script_config.game
+        if script_config.game_settings.controller_type == PC and self.device is None:
+            return None
+        binding = default_binding(script_config)
         if binding.unavailable_reason:
             return f"{binding.unavailable_reason}，请重新选择托管游戏设备"
         if self.device is None or binding.game_id == "-" or binding.device_id == "-":

@@ -253,13 +253,78 @@ async def test_shared_launcher_only_offers_and_accepts_endfield(
     options = await panel_api.device_options(None, script.uid, uid)
     assert [item.value for item in options.data] == [str(end)]
     with pytest.raises(ConfigAggregateError, match="终末地设备"):
-        script.game.device_id = ark
+        script.selection.device_id = ark
         await script.commit()
-    assert script.game.device_id == end
+    assert script.selection.device_id == end
+    assert script.game.game_id == script.game.device_id == "-"
     game.devices.remove(end)
     await game.devices.commit()
     assert not compatible("Win32-Front", game)
     assert not (await panel_api.device_options(None, script.uid, uid)).data
+
+
+@pytest.mark.skipif(
+    not hasattr(MaaEndConfig, "stored_game_bindings"),
+    reason="旧宿主在启用前被拒绝，无法进入设备绑定流程",
+)
+@pytest.mark.parametrize("controller", ["Win32-Front", "ADB"])
+async def test_recreated_device_does_not_take_over_existing_accounts(
+    installation, isolated_host, monkeypatch, controller
+):
+    from app.core import GameManager
+    from app.models.config.game import DEVICE_DELETED_REASON
+    from app.task.game import acquire_configured_device
+
+    runner = await _build_task(installation, [{}, {}], controller=controller)
+    script, game = runner.script_config, runner._test_game
+    monkeypatch.setattr(isolated_host, "ScriptConfig", {script.uid: script})
+    monkeypatch.setattr(
+        isolated_host, "GameConfig", config_manager.get_collection("games")
+    )
+    inherited, explicit = script.users.values()
+    index = "client" if controller == "Win32-Front" else "1"
+    payload = {"info": {"index": index}}
+    device = game.devices.add(GameDeviceEntry, payload=payload)
+    await game.devices.commit()
+    choice = {"game_id": str(game.uid), "device_id": str(device)}
+    default = script.selection if controller == "Win32-Front" else script.game
+    default.device_id = device
+    await script.commit()
+    await explicit.update(explicit.validate_update({"selection": choice}))
+    assert explicit.game.device_id == default.device_id == device
+
+    game.devices.remove(device)
+    await game.devices.commit()
+    await GameManager.repair_dangling_bindings()
+    restored = game.devices.add(GameDeviceEntry, payload=payload)
+    await game.devices.commit()
+    assert restored == device
+    assert inherited.selection.game_id == "@parent"
+    assert any(
+        hint["field"] == "unavailable_reason" and not hint["editable"]
+        for hint in explicit.ui.hints["selection"]
+    )
+    for binding in (default, explicit.selection, explicit.game):
+        assert binding.game_id == game.uid and binding.device_id == "-"
+        assert binding.unavailable_reason == DEVICE_DELETED_REASON
+    assert await acquire_configured_device(
+        explicit, subscriber_id=script.uid, usage="测试"
+    ) == (None, None)
+    await explicit.update(explicit.validate_update({"selection": choice}))
+    assert explicit.game.device_id == device and not explicit.game.unavailable_reason
+    assert all(
+        hint["field"] != "unavailable_reason" for hint in explicit.ui.hints["selection"]
+    )
+    await explicit.update(
+        explicit.validate_update({"selection": {"game_id": "@parent"}})
+    )
+    assert (
+        explicit.selection.device_id == "-" and explicit.selection.game_id == "@parent"
+    )
+    await explicit.update(
+        explicit.validate_update({"selection": {"game_id": str(game.uid)}})
+    )
+    assert explicit.game.device_id == "-"
 
 
 def _write_queue(root, runner, enabled=TASK_NAMES[:-1], *, use_native=False):
@@ -850,8 +915,8 @@ async def test_missing_account_never_runs_native_launcher(
     runner = await _build_task(installation, [{"Info": {"IfQuickConfig": False}}])
     _write_queue(installation, runner, ("ProtocolSpace",))
     user = next(runner.script_config.users.values())
-    user.game.game_id = "-"
-    user.game.unavailable_reason = reason
+    user.selection.game_id = "-"
+    user.selection.unavailable_reason = reason
     await user.commit()
     await asyncio.wait_for(runner.run(), timeout=5)
     item = runner.script_info.user_list[0]
@@ -870,11 +935,11 @@ async def test_account_selecting_the_script_instance_reuses_its_device(
     _write_queue(installation, runner, ("ProtocolSpace",))
     emulator = _bound_emulator(runner, monkeypatch)
     user = next(runner.script_config.users.values())
-    user.game.game_id = str(runner.script_config.game.game_id)
-    user.game.device_id = str(runner.device.device_uid)
+    user.selection.game_id = str(runner.script_config.game.game_id)
+    user.selection.device_id = str(runner.device.device_uid)
     await user.commit()
     acquire = AsyncMock()
-    monkeypatch.setattr("auto_mas_core.UserExpander._prepare_dispatch_device", acquire)
+    monkeypatch.setattr("app.task.user_expander.acquire_configured_device", acquire)
 
     await asyncio.wait_for(runner.run(), timeout=5)
 
@@ -1426,12 +1491,14 @@ async def _independent_device(root):
 
 async def test_unbound_script_never_runs_native_launcher(installation, runtime):
     runner = await _build_task(installation, [{}])
-    runner.script_config.game.game_id = "-"
+    _write_queue(installation, runner, ("ProtocolSpace",))
+    runner.script_config.selection.game_id = "-"
+    runner.script_config.selection.device_id = "-"
     await runner.script_config.commit()
     runner.device = None
     await asyncio.wait_for(runner.run(), timeout=5)
-    assert "托管设置" in str(runner.error)
-    assert runner.script_info.info.status == "异常"
+    assert runner.script_info.user_list[0].status == "异常"
+    assert "继承托管" in runner.script_info.user_list[0].result
     assert not runtime.launches
     runtime.start_game.assert_not_awaited()
 
@@ -1691,14 +1758,14 @@ async def test_first_session_dispatch_checks_mounted_game_maintenance(
     entry = next(iter(runner.script_config.users.values()))
     entry.info.server = legacy_server
     # 分身初始只挂载托管实例，独立账号的引用在申请设备期间由宿主还原。
-    entry.game.game_id = "-"
-    entry.game.device_id = "-"
+    entry.selection.game_id = "-"
+    entry.selection.device_id = "-"
     await entry.commit()
 
     @asynccontextmanager
     async def mount(user):
-        entry.game.game_id = game.uid
-        entry.game.device_id = independent.device_uid
+        entry.selection.game_id = game.uid
+        entry.selection.device_id = independent.device_uid
         await entry.commit()
         yield
 
@@ -1730,11 +1797,11 @@ async def test_session_rechecks_maintenance_after_reacquiring_independent_game(
     independent = await _independent_device(installation)
     game = independent.control.config
     first, _, last = runner.script_config.users.values()
-    first.game.game_id = "-"
-    first.game.device_id = "-"
+    first.selection.game_id = "-"
+    first.selection.device_id = "-"
     await first.commit()
-    last.game.game_id = game.uid
-    last.game.device_id = independent.device_uid
+    last.selection.game_id = game.uid
+    last.selection.device_id = independent.device_uid
     await last.commit()
     # 实例仍在分身配置里。中间账号归还独立设备后，只有再申请才有权确认其类型。
     leased = False
@@ -1749,8 +1816,8 @@ async def test_session_rechecks_maintenance_after_reacquiring_independent_game(
         nonlocal leased
         leased = True
         if user.info.user_id == str(first.uid):
-            first.game.game_id = game.uid
-            first.game.device_id = independent.device_uid
+            first.selection.game_id = game.uid
+            first.selection.device_id = independent.device_uid
             await first.commit()
         try:
             yield
@@ -1797,10 +1864,10 @@ async def test_direct_independent_device_then_parent(
     await independent.control.config.commit()
     for index, entry in enumerate(runner.script_config.users.values()):
         if index in (0, 2):
-            entry.game.game_id = independent.control.config.uid
-            entry.game.device_id = independent.device_uid
+            entry.selection.game_id = independent.control.config.uid
+            entry.selection.device_id = independent.device_uid
         if index == 1 and skip_middle:
-            entry.game.game_id = "-"
+            entry.selection.game_id = "-"
         await entry.commit()
         # 旧账号都保留默认的“官服”，绑定 B 服实例的账号不受官服维护影响。
         if index in (0, 2):
@@ -1839,8 +1906,8 @@ async def test_default_update_failure_only_blocks_matching_accounts(
     independent.control.config.info.channel = "Bilibili"
     await independent.control.config.commit()
     second = list(runner.script_config.users.values())[1]
-    second.game.game_id = independent.control.config.uid
-    second.game.device_id = independent.device_uid
+    second.selection.game_id = independent.control.config.uid
+    second.selection.device_id = independent.device_uid
     await second.commit()
     acquire = AsyncMock(return_value=(independent.ticket, independent))
     monkeypatch.setattr(user_expander, "acquire_configured_device", acquire)
@@ -1852,6 +1919,8 @@ async def test_default_update_failure_only_blocks_matching_accounts(
     independent.control.update_game = AsyncMock(return_value="ready")
     prepare = await runner.prefetch_device(runner.script_info, runner.script_config)
     assert prepare is not None
+    owner, prepare = prepare
+    assert owner is next(runner.script_config.users.values())
     runner.device_preparation = await prepare(runner.device)
     await asyncio.wait_for(runner.run(), timeout=8)
     assert [u.status for u in runner.script_info.user_list] == ["异常", "完成", "异常"]
@@ -1864,7 +1933,9 @@ async def test_default_update_failure_only_blocks_matching_accounts(
     assert len(runtime.launches) == 1
 
 
-@pytest.mark.parametrize("case", ["limit", "yesterday", "direct", "daily", "rebound"])
+@pytest.mark.parametrize(
+    "case", ["limit", "yesterday", "direct", "daily", "rebound", "no_path"]
+)
 async def test_prefetch_respects_daily_admission_before_borrowing_device(
     installation, runtime, monkeypatch, case
 ):
@@ -1876,7 +1947,9 @@ async def test_prefetch_respects_daily_admission_before_borrowing_device(
         TaskItem, "is_queue_task", property(lambda task: case != "direct")
     )
     config.run.proxy_times_limit = 1
-    account.data.proxy_times = 0 if case in {"daily", "rebound"} else 1
+    if case == "no_path":
+        config.info.path = None
+    account.data.proxy_times = 0 if case in {"daily", "rebound", "no_path"} else 1
     account.data.last_proxy_date = now - timedelta(days=int(case == "yesterday"))
     if case == "daily":
         account.info.if_quick_config = True
@@ -1887,15 +1960,17 @@ async def test_prefetch_respects_daily_admission_before_borrowing_device(
     await account.commit()
     before = account.data.model_dump()
     prepare = await runner.prefetch_device(script, config)
-    assert (prepare is None) == (case in {"limit", "daily"})
+    assert (prepare is None) == (case in {"limit", "daily", "no_path"})
     assert account.data.model_dump() == before
     if case == "rebound":
         independent = await _independent_device(installation)
-        account.game.game_id = independent.control.config.uid
-        account.game.device_id = independent.device_uid
+        account.selection.game_id = independent.control.config.uid
+        account.selection.device_id = independent.device_uid
         await account.commit()
         runner.device.control.can_update_game = lambda uid: True
         runner.device.control.update_game = AsyncMock(return_value="ready")
+        owner, prepare = prepare
+        assert owner is account
         await prepare(runner.device)
         runner.device.control.update_game.assert_not_awaited()
 
@@ -1918,8 +1993,8 @@ async def test_only_independent_account_skips_default_update(
     independent.control.config.info.channel = "Bilibili"
     await independent.control.config.commit()
     selected = runner.resolve_user(runner.script_info.user_list[0])
-    selected.game.game_id = independent.control.config.uid
-    selected.game.device_id = independent.device_uid
+    selected.selection.game_id = independent.control.config.uid
+    selected.selection.device_id = independent.device_uid
     await selected.commit()
     monkeypatch.setattr(
         user_expander,
@@ -2045,3 +2120,79 @@ async def test_manual_stop_between_accounts(installation, runtime, monkeypatch, 
     assert runner.device.control.close.await_count == int(close)
     assert len(runtime.launches) == 1
     assert not any(entry.is_locked for entry in runner.script_config.users.values())
+
+
+async def test_pc_dispatch_uses_account_projection_and_releases_before_channel_switch(
+    installation, runtime, monkeypatch, isolated_host
+):
+    """真实宿主串行订阅，游戏进程和上游任务使用隔离边界替身。"""
+    from app.config.task_projection import _export_task_input
+    from app.core import GameManager
+
+    events = []
+
+    class Control(GameControl):
+        async def refresh(self):
+            pass
+
+        async def open(self, device_uid, *, ticket):
+            self.check_subscription(device_uid, ticket)
+
+        async def close(self, device_uid, *, ticket):
+            self.check_subscription(device_uid, ticket)
+            events.append(("close", self.config.info.channel))
+
+        async def _on_device_unsubscribed(self, uid):
+            events.append(("release", self.config.info.channel))
+
+        async def is_running(self, device_uid, *, ticket):
+            return True
+
+        show = hide = minimize = maximize = open
+
+    runner = await _build_task(installation, [{"Info": {"IfQuickConfig": False}}] * 3)
+    runner.device = None
+    _write_queue(installation, runner, ("ProtocolSpace",))
+    script = runner.script_config
+    second = await _independent_device(installation)
+    other = second.control.config
+    other.info.channel = "Bilibili"
+    await other.commit()
+    games = config_manager.get_collection("games")
+    monkeypatch.setattr(isolated_host, "GameConfig", games)
+    for game in games.values():
+        assert not game.info.concurrent_execution
+        GameManager.create_control(config=game, control_class=Control)
+    inherited, independent, last = script.users.values()
+    default = (script.selection.game_id, script.selection.device_id)
+    target = (other.uid, second.device_uid)
+    independent.selection.game_id, independent.selection.device_id = target
+    await independent.commit()
+    assert script.game.game_id == "-"
+    assert inherited.selection.game_id == last.selection.game_id == "@parent"
+    assert (inherited.game.game_id, inherited.game.device_id) == default
+    assert (independent.game.game_id, independent.game.device_id) == target
+    script.selection.game_id, script.selection.device_id = target
+    await script.commit()
+    assert independent.selection.game_id == inherited.game.game_id == other.uid
+    script.selection.game_id, script.selection.device_id = default
+    await script.commit()
+    assert (
+        inherited.game.game_id == default[0] and independent.game.game_id == other.uid
+    )
+    assert _export_task_input(independent)["selection"]["game_id"] == str(other.uid)
+    assert _export_task_input(script)["selection"]["game_id"] == str(default[0])
+    persisted = await script.to_dict()
+    copy = MaaEndConfig.build(payload=persisted)
+    await copy.activate()
+    assert copy.users[independent.uid].game.game_id == other.uid
+    assert copy.users[inherited.uid].selection.game_id == "@parent"
+    assert copy.users[inherited.uid].game.device_id == default[1]
+    await asyncio.wait_for(runner.run(), timeout=10)
+    assert [u.status for u in runner.script_info.user_list] == ["完成"] * 3
+    assert [channel for action, channel in events if action == "release"] == [
+        "CN",
+        "Bilibili",
+        "CN",
+    ]
+    assert all(not game.is_locked for game in games.values())
