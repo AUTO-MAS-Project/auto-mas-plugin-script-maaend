@@ -2062,6 +2062,9 @@ async def test_prefetch_respects_daily_admission_before_borrowing_device(
 async def test_cancel_preparation_releases_temporary_subscription(
     installation, monkeypatch
 ):
+    monkeypatch.setattr(
+        expander.GameMaintenance, "get_active", AsyncMock(return_value=None)
+    )
     runner = await _build_task(installation, [{}])
     started = asyncio.Event()
 
