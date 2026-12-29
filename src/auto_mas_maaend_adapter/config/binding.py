@@ -119,7 +119,11 @@ class DeviceChoice(ConfigGroup):
         if uid in ("-", "@parent"):
             return "-"
         entry = (info.context or {}).get("entry")
-        if value == "-" or entry is None or entry.activation_state == NodeState.INACTIVE:
+        if (
+            value == "-"
+            or entry is None
+            or entry.activation_state == NodeState.INACTIVE
+        ):
             return value
         # 新建账号也可能与厂商删除并发。由标准绑定校验设备归属与可用性。
         GameBinding.model_validate(
