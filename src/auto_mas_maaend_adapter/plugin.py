@@ -161,9 +161,7 @@ class Plugin(ScriptAdapterPlugin):
         Config.ScriptConfig.connect(on_collection, kind="reload_type")
         MaaEndConfig.connect(on_script_change, kind="set")
 
-        stop_watching = watch_selections(
-            Config.GameConfig, Config.ScriptConfig, self.background_tasks
-        )
+        stop_watching = watch_selections(Config.GameConfig, Config.ScriptConfig)
 
         def disconnect() -> None:
             stop_watching()
