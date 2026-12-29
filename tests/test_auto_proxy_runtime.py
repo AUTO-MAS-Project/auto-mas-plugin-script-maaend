@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from app.config import ConfigCollection, config_manager
 from app.core import History
+from app.core.background_tasks import BackgroundTaskRegistry
 from app.models.config.game import TRIGGER_TICKET, GameDeviceEntry, GameEntry
 from app.models.emulator import DeviceInfo, DeviceStatus
 from app.models.game_maintenance import MaintenanceWindow
@@ -50,6 +51,16 @@ def registered_devices(monkeypatch):
         "game_type_key",
         lambda game: "hypergryph_launcher" if game.info.type == "client" else "general",
     )
+
+
+class BoundaryControl(GameControl):
+    async def refresh(self):
+        pass
+
+    async def open(self, device_uid, *, ticket):
+        self.check_subscription(device_uid, ticket)
+
+    close = show = hide = minimize = maximize = open
 
 
 class BoundaryGame(GameEntry):
@@ -263,10 +274,6 @@ async def test_shared_launcher_only_offers_and_accepts_endfield(
     assert not (await panel_api.device_options(None, script.uid, uid)).data
 
 
-@pytest.mark.skipif(
-    not hasattr(MaaEndConfig, "stored_game_bindings"),
-    reason="旧宿主在启用前被拒绝，无法进入设备绑定流程",
-)
 @pytest.mark.parametrize("controller", ["Win32-Front", "ADB"])
 async def test_recreated_device_does_not_take_over_existing_accounts(
     installation, isolated_host, monkeypatch, controller
@@ -293,11 +300,22 @@ async def test_recreated_device_does_not_take_over_existing_accounts(
     await explicit.update(explicit.validate_update({"selection": choice}))
     assert explicit.game.device_id == default.device_id == device
 
-    game.devices.remove(device)
-    await game.devices.commit()
-    await GameManager.repair_dangling_bindings()
-    restored = game.devices.add(GameDeviceEntry, payload=payload)
-    await game.devices.commit()
+    from auto_mas_maaend_adapter.config.binding import watch_selections
+
+    GameManager.create_control(config=game, control_class=BoundaryControl)
+    registry = BackgroundTaskRegistry()
+    tasks = registry.register_group("choices", max_running=1, max_retained=1)
+    disconnect = watch_selections(
+        isolated_host.GameConfig, isolated_host.ScriptConfig, tasks
+    )
+    try:
+        game.devices.remove(device)
+        await game.devices.commit()
+        restored = game.devices.add(GameDeviceEntry, payload=payload)
+        await game.devices.commit()
+    finally:
+        disconnect()
+        await registry.unregister_group(tasks)
     assert restored == device
     assert inherited.selection.game_id == "@parent"
     assert any(
@@ -325,6 +343,69 @@ async def test_recreated_device_does_not_take_over_existing_accounts(
         explicit.validate_update({"selection": {"game_id": str(game.uid)}})
     )
     assert explicit.game.device_id == "-"
+
+
+@pytest.mark.parametrize("whole_game", [False, True])
+async def test_deleted_choice_is_rechecked_after_unlock_and_reload(
+    installation, isolated_host, monkeypatch, whole_game
+):
+    from auto_mas_maaend_adapter.config.binding import watch_selections
+
+    runner = await _build_task(installation, [{}, {}, {}])
+    games = config_manager.get_collection("games")
+    monkeypatch.setattr(isolated_host, "GameConfig", games)
+    script, game = runner.script_config, runner._test_game
+    inherited, fixed, rebound = script.users.values()
+    device = script.selection.device_id
+    other = await _independent_device(installation)
+    choice = {"game_id": game.uid, "device_id": device}
+    for user in (fixed, rebound):
+        await user.update(user.validate_update({"selection": choice}))
+    saved = await script.to_dict()
+    registry = BackgroundTaskRegistry()
+    tasks = registry.register_group("choices", max_running=1, max_retained=1)
+    occupied = asyncio.Event()
+    tasks.spawn(occupied.wait, retain_result=False)
+    disconnect = watch_selections(games, {script.uid: script}, tasks)
+    try:
+        ticket = await script.lock_x(cascade=False)
+        try:
+            if whole_game:
+                games.remove(game.uid)
+                await games.commit()
+            else:
+                game.devices.remove(device)
+                await game.devices.commit()
+            assert inherited.game.device_id == fixed.game.device_id == device
+            await rebound.update(
+                rebound.validate_update(
+                    {
+                        "selection": {
+                            "game_id": other.control.config.uid,
+                            "device_id": other.device_uid,
+                        }
+                    }
+                )
+            )
+        finally:
+            await script.unlock(ticket)
+        occupied.set()
+        async with asyncio.timeout(3):
+            while fixed.game.device_id != "-" or inherited.game.device_id != "-":
+                await asyncio.sleep(0.01)
+        assert rebound.game.device_id == other.device_uid
+    finally:
+        disconnect()
+        await registry.unregister_group(tasks)
+
+    copy = MaaEndConfig.build(payload=saved)
+    await copy.activate()
+    for loaded in (script, copy):
+        assert loaded.users[inherited.uid].selection.game_id == "@parent"
+        for selected in (loaded.selection, loaded.users[fixed.uid].selection):
+            assert selected.device_id == "-"
+            assert selected.game_id == ("-" if whole_game else game.uid)
+            assert bool(selected.unavailable_reason) != whole_game
 
 
 def _write_queue(root, runner, enabled=TASK_NAMES[:-1], *, use_native=False):
@@ -1363,9 +1444,10 @@ async def test_all_users_in_maintenance_leave_installation_untouched(
 
     runner.device.control.can_update_game = lambda uid: True
     runner.device.control.update_game = AsyncMock(return_value="ready")
-    assert (
-        await runner.prefetch_device(runner.script_info, runner.script_config) is None
+    monkeypatch.setattr(
+        expander.script_update, "check_update", AsyncMock(return_value="无需更新")
     )
+    await _prefetch(runner, monkeypatch)
     await asyncio.wait_for(runner.run(), timeout=5)
     runner.device.control.update_game.assert_not_awaited()
 
@@ -1893,6 +1975,42 @@ async def test_direct_independent_device_then_parent(
     assert events == ["close", "release", "parent"] * expected
 
 
+async def _prefetch(runner, monkeypatch, *, during_subscription=None):
+    """运行插件登记的同一入口，先查下载，再在托管锁内复查。"""
+    from app.core import Config, GameManager
+    from app.models.task import current_task_info
+
+    from auto_mas_maaend_adapter.plugin import Plugin
+
+    task, config, game = runner.task_info, runner.script_config, runner._test_game
+    monkeypatch.setattr(Config, "GameConfig", config_manager.get_collection("games"))
+    monkeypatch.setattr(Config, "ScriptConfig", {config.uid: config})
+
+    class Control(BoundaryControl):
+        async def _on_device_subscribed(self, device_uid, expect):
+            assert config.is_locked
+            if during_subscription is not None:
+                await during_subscription()
+
+    control = GameManager.create_control(config=game, control_class=Control)
+    control.can_update_game = lambda uid: True
+    control.update_game = runner.device.control.update_game
+    check = Plugin.decl.prefetch_check
+    token = current_task_info.set(task)
+    try:
+        await check(config)
+        control.update_game.assert_not_awaited()
+        await task.set_current_index(0)
+        ticket = await config.lock_x(cascade=False)
+        try:
+            await check(config)
+        finally:
+            await config.unlock(ticket)
+    finally:
+        current_task_info.reset(token)
+    assert not game.is_locked and control.device_usage(runner.device.device_uid) is None
+
+
 async def test_default_update_failure_only_blocks_matching_accounts(
     installation, runtime, monkeypatch
 ):
@@ -1911,22 +2029,18 @@ async def test_default_update_failure_only_blocks_matching_accounts(
     await second.commit()
     acquire = AsyncMock(return_value=(independent.ticket, independent))
     monkeypatch.setattr(user_expander, "acquire_configured_device", acquire)
-    monkeypatch.setattr(GameManager, "unsubscribe", AsyncMock())
     parent_update = AsyncMock(side_effect=TimeoutError("下载超时"))
     runner.device.control.can_update_game = lambda uid: True
     independent.control.can_update_game = lambda uid: True
     runner.device.control.update_game = parent_update
     independent.control.update_game = AsyncMock(return_value="ready")
-    prepare = await runner.prefetch_device(runner.script_info, runner.script_config)
-    assert prepare is not None
-    owner, prepare = prepare
-    assert owner is next(runner.script_config.users.values())
-    runner.device_preparation = await prepare(runner.device)
+    await _prefetch(runner, monkeypatch)
+    parent_update.assert_awaited_once()
+    monkeypatch.setattr(GameManager, "unsubscribe", AsyncMock())
     await asyncio.wait_for(runner.run(), timeout=8)
     assert [u.status for u in runner.script_info.user_list] == ["异常", "完成", "异常"]
-    parent_update.assert_awaited_once_with(
-        runner.device.device_uid, ticket=runner.device.ticket
-    )
+    parent_update.assert_awaited_once()
+    assert parent_update.await_args.args == (runner.device.device_uid,)
     independent.control.update_game.assert_awaited_once_with(
         independent.device_uid, ticket=independent.ticket
     )
@@ -1959,20 +2073,43 @@ async def test_prefetch_respects_daily_admission_before_borrowing_device(
     await config.commit()
     await account.commit()
     before = account.data.model_dump()
-    prepare = await runner.prefetch_device(script, config)
-    assert (prepare is None) == (case in {"limit", "daily", "no_path"})
-    assert account.data.model_dump() == before
-    if case == "rebound":
+
+    async def rebind():
         independent = await _independent_device(installation)
         account.selection.game_id = independent.control.config.uid
         account.selection.device_id = independent.device_uid
         await account.commit()
-        runner.device.control.can_update_game = lambda uid: True
-        runner.device.control.update_game = AsyncMock(return_value="ready")
-        owner, prepare = prepare
-        assert owner is account
-        await prepare(runner.device)
+
+    runner.device.control.update_game = AsyncMock(return_value="ready")
+    await _prefetch(
+        runner, monkeypatch, during_subscription=rebind if case == "rebound" else None
+    )
+    if case in {"limit", "daily", "no_path", "rebound"}:
         runner.device.control.update_game.assert_not_awaited()
+    else:
+        runner.device.control.update_game.assert_awaited_once()
+    assert account.data.model_dump() == before
+
+
+async def test_cancel_preparation_releases_temporary_subscription(
+    installation, monkeypatch
+):
+    runner = await _build_task(installation, [{}])
+    started = asyncio.Event()
+
+    async def update(uid, *, ticket):
+        started.set()
+        await asyncio.Event().wait()
+
+    runner.device.control.update_game = AsyncMock(side_effect=update)
+    task = asyncio.create_task(_prefetch(runner, monkeypatch))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled()
+    assert not runner._test_game.is_locked and not runner.script_config.is_locked
 
 
 async def test_only_independent_account_skips_default_update(
@@ -2006,9 +2143,7 @@ async def test_only_independent_account_skips_default_update(
         device.control.can_update_game = lambda uid: True
         device.control.update_game = AsyncMock(return_value="ready")
 
-    assert (
-        await runner.prefetch_device(runner.script_info, runner.script_config) is None
-    )
+    await _prefetch(runner, monkeypatch)
     await asyncio.wait_for(runner.run(), timeout=8)
     runner.device.control.update_game.assert_not_awaited()
     independent.control.update_game.assert_awaited_once_with(
@@ -2182,6 +2317,13 @@ async def test_pc_dispatch_uses_account_projection_and_releases_before_channel_s
     )
     assert _export_task_input(independent)["selection"]["game_id"] == str(other.uid)
     assert _export_task_input(script)["selection"]["game_id"] == str(default[0])
+    from app.execution_session.projection import runtime_paths
+
+    for owner in (script, independent):
+        assert all(
+            group not in ("game", "selection")
+            for group, _ in runtime_paths(owner, _export_task_input(owner))
+        )
     persisted = await script.to_dict()
     copy = MaaEndConfig.build(payload=persisted)
     await copy.activate()

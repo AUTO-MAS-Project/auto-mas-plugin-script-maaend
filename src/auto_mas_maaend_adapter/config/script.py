@@ -45,7 +45,7 @@ from auto_mas_core.host.config_types import (
 from auto_mas_core.host.models_config_shared import none_as
 from pydantic import Field, model_validator
 
-from .binding import PC, DeviceChoice, ScriptTarget, normalize_choice
+from .binding import PC, DeviceChoice, ScriptTarget, normalize_choice, restore_choice
 from .user import MaaEndUserConfig
 
 MaaEndInstallPath = Annotated[
@@ -55,7 +55,6 @@ MaaEndInstallPath = Annotated[
 
 
 class MaaEndConfig(ScriptEntry):
-    game_binding_groups: ClassVar[tuple[str, ...]] = ("game", "selection")
     # PC 默认设备只用于解析账号目标，原生 game 保留给安卓托管。
     ui_blocks = (
         DeclarativeBlock(("info", "action")),
@@ -90,9 +89,10 @@ class MaaEndConfig(ScriptEntry):
     game: Annotated[
         ScriptTarget, ui(visibility=lambda entry: entry._native_visibility())
     ] = Field(default_factory=ScriptTarget)
+    # 冻结分组使其作为任务输入下发，编辑时仍允许按字段保存。
     selection: Annotated[
         DeviceChoice, ui(visibility=lambda entry: entry._pc_visibility())
-    ] = Field(default_factory=DeviceChoice)
+    ] = Field(default_factory=DeviceChoice, frozen=True)
     game_settings: GameFields = Field(default_factory=GameFields)
 
     @ui_visibility("game_settings.controller_type")
@@ -336,9 +336,9 @@ class MaaEndConfig(ScriptEntry):
         return data
 
     async def _activate_from_payload(self, payload, *, regenerate_uuids=False):
-        await super()._activate_from_payload(
-            type(self).normalize_payload(payload), regenerate_uuids=regenerate_uuids
-        )
+        data = type(self).normalize_payload(payload)
+        restore_choice(data)
+        await super()._activate_from_payload(data, regenerate_uuids=regenerate_uuids)
 
     users: ConfigCollection[MaaEndUserConfig] = collection(MaaEndUserConfig)
 

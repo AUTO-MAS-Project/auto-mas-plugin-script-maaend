@@ -145,11 +145,6 @@ async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
     monkeypatch.setitem(config_manager._collections, "ScriptConfig", scripts)
     monkeypatch.setitem(config_manager._collections, "PlanConfig", plans)
     monkeypatch.setattr(Plugin, "script_types", {record.uid: Adapter.decl})
-    if not hasattr(MaaEndConfig, "stored_game_bindings"):
-        with pytest.raises(RuntimeError, match="请先更新宿主"):
-            await adapter.pre_enable()
-        assert not hasattr(adapter, "_config_service")
-        return
     await adapter.pre_enable()
     frontend = frontend_mount()
     monkeypatch.setitem(Plugin._calls, record.uid, frontend.gate)

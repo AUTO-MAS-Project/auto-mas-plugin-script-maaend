@@ -19,6 +19,7 @@
 
 import asyncio
 from contextlib import ExitStack, suppress
+from contextvars import ContextVar
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -30,7 +31,13 @@ from auto_mas_core.adapters.script import point
 from auto_mas_core.execution_session import is_worker
 from auto_mas_core.host import core_notify_report as _node_report
 from auto_mas_core.host.config import ConfigCollection, config_manager
-from auto_mas_core.host.core import Config, GameMaintenance, Notify, Publisher
+from auto_mas_core.host.core import (
+    Config,
+    GameMaintenance,
+    GameManager,
+    Notify,
+    Publisher,
+)
 from auto_mas_core.host.core_notify_task_content import (
     push_maintenance_notice,
     screenshot_entries,
@@ -45,6 +52,7 @@ from auto_mas_core.host.models_notification_report import (
     UserReportText,
 )
 from auto_mas_core.host.models_schema import DownloadRequest, WSTaskNoticeData
+from auto_mas_core.host.models_task import current_task_info
 from auto_mas_core.host.services import script_install
 from auto_mas_core.host.task_maintenance import get_user_maintenance
 from auto_mas_core.host.task_proxy_helpers import push_dispatch_log
@@ -59,6 +67,7 @@ from auto_mas_core.host.utils import (
 )
 from auto_mas_core.host.utils import io as _utils_io
 from auto_mas_core.host.utils_common_fluxdown_cli import FluxdownCancelUnconfirmed
+from auto_mas_core.services import wait_until_settled
 
 from . import notifications as _format_maaend
 from .config import MaaEndConfig, MaaEndUserConfig
@@ -74,6 +83,10 @@ from .tools.backup_archive import archive_native_backup
 from .tools.managed_recovery import MaaEndInstallAdapter, discard_uncommitted_staging
 
 logger = get_logger("MaaEnd 调度器")
+# L2 的持锁复查与本地 L3 在同一任务上下文内执行。只交接本次运行的结果，不传票据。
+_prepared: ContextVar[tuple[UUID, DeviceUpdates] | None] = ContextVar(
+    "maaend_prepared_devices", default=None
+)
 _SUPPORTED_MODES = (
     TaskMode.AUTO_PROXY,
     TaskMode.SCRIPT_CONFIG,
@@ -160,9 +173,24 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         # 仅供本轮报告计数：因安装失败未执行的账号与普通禁用/维护跳过不同。
         self._update_blocked_users: set[UUID] = set()
 
-    @staticmethod
-    async def check_prefetch(config) -> list:
-        """在允许接管更新且已配置安装目录时检查更新候选，返回文件身份和适用渠道的下载请求。"""
+    @classmethod
+    async def check_prefetch(cls, config) -> list:
+        """首次只报程序下载需求。L2 已选定本轮托管并持锁复查时，先准备游戏。"""
+        task = current_task_info.get()
+        if (
+            task is not None
+            and task.mode == TaskMode.AUTO_PROXY
+            and task.current.index is not None
+        ):
+            script = task.scripts[task.current.index]
+            if (
+                script.info.execution_session.kind == "main"
+                and script.info.script_id == str(config.uid)
+                and config.is_locked
+            ):
+                await cls(script, config)._prepare_default_device()
+
+        # 游戏更新与 MaaEnd 脚本程序的更新开关相互独立。
         if (
             not config.program_update.takeover_enabled
             or config.info.path is None
@@ -194,12 +222,12 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             )
         )
 
-    @classmethod
-    async def prefetch_device(cls, script, config):
-        """仅为本轮可运行且使用默认 PC 设备的账号申请临时订阅。"""
+    async def _prepare_default_device(self) -> None:
+        """只为本轮可运行账号使用的默认设备借用一次临时订阅。"""
         from .auto_proxy import daily_limit_reached, daily_task_records
         from .config.binding import PC, compatible
 
+        config, script = self.script_config, self.script_info
         default = config.selection
         if (
             config.game_settings.controller_type != PC
@@ -213,17 +241,16 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
                 default.device_id,
             )
         ):
-            return None
-        runner = cls(script, config)
+            return
 
         def eligible(user, account):
             now = datetime.now(tz=UTC4)
             return (
                 isinstance(account, MaaEndUserConfig)
-                and runner.resolve_user(user) is account
-                and runner.can_run_user(account)
-                and runner._uses_default_device(account)
-                and not daily_limit_reached(runner.task_info, config, account, now)
+                and self.resolve_user(user) is account
+                and self.can_run_user(account)
+                and self._uses_default_device(account)
+                and not daily_limit_reached(self.task_info, config, account, now)
                 # 已有当天的每日任务记录时，交给账号结合实际计划判断还有没有任务。
                 and not (
                     account.info.if_quick_config
@@ -232,25 +259,41 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
             )
 
         for user in script.users.values():
-            account = runner.resolve_user(user)
+            account = self.resolve_user(user)
             if eligible(user, account):
                 break
         else:
-            return None
+            return
 
         # 同一默认设备只有一个渠道。这里只读准入，不提前结算账号或发送维护通知。
-        if await runner._maintenance_window(account) is not None or not eligible(
+        if await self._maintenance_window(account) is not None or not eligible(
             user, account
         ):
-            return None
+            return
 
-        async def prepare(device):
-            # 等待设备时账号仍可被禁用、删除或改绑，不能继续更新旧设备。
+        ticket = None
+        try:
+            try:
+                # 忙时留到账号申请正式订阅后再做。临时订阅不调整游戏显示设置。
+                async with asyncio.timeout(5):
+                    control, ticket = await GameManager.subscribe(
+                        default.game_id, subscriber_id=self.task_info.uid, kind="client"
+                    )
+                    device = await control.subscribe_device(
+                        ticket, default.device_id, f"{script.info.name} 预更新"
+                    )
+            except (TimeoutError, ValueError, OSError, RuntimeError) as exc:
+                await script.append_log(f"预更新暂未取得设备，派发时重新准备：{exc}\n")
+                return
+            # 等待订阅期间账号仍可被禁用、删除或改绑。
             if eligible(user, account):
-                await runner.device_updates.ensure(script, device)
-            return runner.device_updates
-
-        return account, prepare
+                await self.device_updates.ensure(script, device)
+                _prepared.set((script.uid, self.device_updates))
+        finally:
+            if ticket is not None:
+                await wait_until_settled(
+                    asyncio.create_task(GameManager.unsubscribe(ticket))
+                )
 
     @classmethod
     async def prepare_execution_session(cls, script, config) -> None:
@@ -571,9 +614,10 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
 
     async def prepare(self) -> None:
         """接收本轮预更新结果，缺少的设备由准入后的账号按实际绑定补做。"""
-        prepared = getattr(self, "device_preparation", None)
-        if isinstance(prepared, DeviceUpdates):
-            self.device_updates = prepared
+        prepared = _prepared.get()
+        if prepared is not None and prepared[0] == self.script_info.uid:
+            self.device_updates = prepared[1]
+            _prepared.set(None)
 
         # 与旧实现一致：开始时间在检查通过、进入准备阶段时取，不把等锁与检查算进去。
         self.begin_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

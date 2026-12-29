@@ -75,6 +75,7 @@ from .binding import (
     DeviceChoice,
     default_binding,
     normalize_choice,
+    restore_choice,
 )
 from .plan import MaaEndPlanConfig
 
@@ -165,15 +166,15 @@ def _tag_remained_days(config: Any) -> dict:
 
 
 class MaaEndUserConfig(UserEntry):
-    game_binding_groups: ClassVar[tuple[str, ...]] = ("selection",)
     ui_blocks = (
         PluginBlock("user", ("info", "selection", "task", "action")),
         DeclarativeBlock(("notify",)),
     )
 
+    # 冻结分组使其作为任务输入下发，编辑时仍允许按字段保存。
     selection: Annotated[
         DeviceChoice, ui(visibility=lambda entry: entry._game_visibility())
-    ] = Field(default_factory=DeviceChoice)
+    ] = Field(default_factory=DeviceChoice, frozen=True)
 
     def _effective_binding(self):
         script = self.parent.parent if self.parent is not None else None
@@ -741,6 +742,7 @@ class MaaEndUserConfig(UserEntry):
     async def _activate_from_payload(self, payload, *, regenerate_uuids=False):
         """先迁移历史载荷，再交给配置框架激活节点与嵌套集合。"""
         data = type(self).normalize_payload(payload)
+        restore_choice(data)
         script = self.parent.parent if self.parent is not None else None
         # 仅对新建且未指明选择的账号沿用宿主默认继承。显式的“-”也必须保留。
         if (

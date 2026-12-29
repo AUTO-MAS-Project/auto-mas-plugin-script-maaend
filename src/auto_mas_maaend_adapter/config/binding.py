@@ -1,18 +1,23 @@
 """从已登记的游戏目标收窄本专项可使用的控制器。"""
 
+import asyncio
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
 
 from auto_mas_core import (
     AccountGameBinding,
+    DualKeyCollection,
     GameBinding,
+    GameEntry,
     UiVisibility,
     config_manager,
     ui,
 )
+from auto_mas_core.execution_session import is_worker
 from auto_mas_core.host.config import ConfigGroup, NodeState, Virtual
-from auto_mas_core.host.core import GameManager
+from auto_mas_core.host.core import Config, GameManager
 from maafw_interface.host.device_state import bound_game
 from pydantic import Field, ValidationInfo, field_validator
 
@@ -156,6 +161,115 @@ async def normalize_choice(sender, event):
         changed = True
     if changed:
         await sender.commit()
+
+
+def _missing_choice(games, game_id, device_id, *, restoring=False):
+    if game_id in ("-", "@parent"):
+        return None
+    game = games.get(game_id)
+    if game is None:
+        return {"game_id": "-", "device_id": "-", "unavailable_reason": ""}
+    if device_id != "-" and (restoring or device_id not in game.devices):
+        return {"device_id": "-", "unavailable_reason": "所绑定的设备实例已删除"}
+    return None
+
+
+def restore_choice(data):
+    """托管和账号在游戏集合之后激活。分身只载入部分游戏，不能以此判定删除。"""
+    selection = data.get("selection")
+    if not isinstance(selection, dict) or is_worker():
+        return
+    games = Config.GameConfig
+    if games.activation_state != NodeState.ACTIVE:
+        return
+    choice = DeviceChoice.model_validate(selection)
+    if patch := _missing_choice(games, choice.game_id, choice.device_id):
+        selection.update(patch)
+
+
+async def clear_missing_choice(owner, games, *, restoring=False):
+    choice = owner.selection
+    if patch := _missing_choice(
+        games, choice.game_id, choice.device_id, restoring=restoring
+    ):
+        await owner.update(
+            type(owner).model_validate({"selection": patch}), check_visibility=False
+        )
+
+
+def watch_selections(games, scripts, background_tasks):
+    """主进程只维护本插件保存的选择，分身只拥有部分游戏快照。"""
+    from .script import MaaEndConfig
+
+    pending = {}
+    retry = None
+    worker = None
+
+    async def repair():
+        for key, (script, owner) in list(pending.items()):
+            async with config_manager.transaction():
+                if script.is_locked or owner.is_locked:
+                    continue
+                pending.pop(key, None)
+                if not (owner.deleted or script.deleted):
+                    await clear_missing_choice(owner, games)
+
+    def schedule():
+        nonlocal retry, worker
+        retry = None
+        if not pending or background_tasks.closing:
+            return
+        # 只在有可写对象时借用插件任务组，等锁和等待空闲名额期间不占用任务槽。
+        if any(not s.is_locked and not o.is_locked for s, o in pending.values()):
+            worker = background_tasks.spawn(repair, retain_result=False)
+            if worker is not None:
+                worker.add_done_callback(lambda _: schedule())
+                return
+        retry = asyncio.get_running_loop().call_later(0.15, schedule)
+
+    def defer(script, owner):
+        pending[id(owner)] = script, owner
+        if retry is None and (worker is None or worker.done()):
+            schedule()
+
+    async def changed(sender, event):
+        if is_worker() or event.kind not in ("add", "remove"):
+            return
+        if sender is games:
+            game_id, device_id = event.uid, None
+        else:
+            game = sender.parent
+            if not isinstance(game, GameEntry) or game.parent is not games:
+                return
+            game_id, device_id = game.uid, event.uid
+        for script in scripts.values():
+            if not isinstance(script, MaaEndConfig):
+                continue
+            for owner in (script, *script.users.values()):
+                choice = owner.selection
+                if choice.game_id != game_id or (
+                    device_id is not None and choice.device_id != device_id
+                ):
+                    continue
+                # 同编号重建设备可能复用旧 UUID，旧引用未清理前不能接管账号。
+                if script.is_locked or owner.is_locked:
+                    if event.kind == "add":
+                        raise ValueError("设备仍被托管引用，请在托管结束后重新刷新")
+                    config_manager.on_commit(partial(defer, script, owner))
+                    continue
+                await clear_missing_choice(owner, games, restoring=event.kind == "add")
+
+    games.connect(changed)
+    DualKeyCollection.connect(changed)
+
+    def disconnect():
+        if retry is not None:
+            retry.cancel()
+        pending.clear()
+        DualKeyCollection.disconnect(changed)
+        games.disconnect(changed)
+
+    return disconnect
 
 
 def filter_games(hints, script, *, user=None):
