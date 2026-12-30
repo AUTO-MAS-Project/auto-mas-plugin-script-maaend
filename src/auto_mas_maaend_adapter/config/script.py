@@ -24,7 +24,7 @@ from copy import deepcopy
 from pathlib import Path as NativePath
 from typing import Annotated, ClassVar, Literal
 
-from auto_mas_core import DeclarativeBlock, Plugin, PluginBlock, ScriptEntry, ui
+from auto_mas_core import Plugin, ScriptEntry, ui
 from auto_mas_core.host.config import (
     ConfigCollection,
     ConfigGroup,
@@ -55,13 +55,6 @@ MaaEndInstallPath = Annotated[
 
 
 class MaaEndConfig(ScriptEntry):
-    # 原生 game 专用于目标绑定，专项字段单独保存。只在游戏管理区块合并展示。
-    ui_blocks = (
-        DeclarativeBlock(("info", "action")),
-        PluginBlock("game", ("game_settings", "game")),
-        DeclarativeBlock(("execution_session", "run", "program_update")),
-    )
-
     class GameFields(ConfigGroup):
         controller_type: str = Field(default="", description="控制器类型")
 

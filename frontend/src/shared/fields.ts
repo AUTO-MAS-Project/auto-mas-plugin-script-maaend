@@ -30,8 +30,7 @@ export function taskOptions<T>(values?: Record<string, T>): Record<string, T> {
 }
 
 export function panelChanges(changes: ConfigChange[]): PluginPanelChange[] {
-  // 宿主接受 JSON 配置值。CUT SDK 的公开类型暂时只声明标量。
-  return changes as PluginPanelChange[]
+  return changes
 }
 
 export function assertSaved(result: PluginPanelSaveResult) {
