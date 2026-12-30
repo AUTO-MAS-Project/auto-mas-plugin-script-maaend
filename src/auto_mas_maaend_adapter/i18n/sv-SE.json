@@ -178,7 +178,6 @@
   "plugins.maaend_adapter.panel.importConfigConfirm": "Nuvarande ursprungliga MaaEnd-konfiguration läses in och skriver över den aktiva hanterade baskonfigurationen. Fortsätta?",
   "plugins.maaend_adapter.panel.importConfirm": "Importera från MaaEnd-installationen och ersätt den aktuella delade eller per-kontokonfigurationen?",
   "plugins.maaend_adapter.panel.importDone": "MaaEnd-konfiguration importerad.",
-  "plugins.maaend_adapter.panel.win32Only": "Använd MaaEnd-inställningarna för denna kontroller.",
   "plugins.maaend_adapter.config.info.id.tip": "Används för att byta konton. På CN-servrar anger du telefonnumret. De sista fyra siffrorna används för matchning. Lämna tomt om du inte byter.",
   "plugins.maaend_adapter.config.info.password.tip": "Kontot lösenord lagras endast för referens",
   "plugins.maaend_adapter.panel.servers": "Servrar tillgängliga i denna installation",
