@@ -64,6 +64,11 @@ def test_decl_declares_restore_pools():
     assert list(pools) == RESTORE_POOLS
 
 
+def test_decl_allows_mod_avd_binding():
+    """ModAVD 通过 ADB 接入，专项声明支持绑定其游戏目标。"""
+    assert Plugin().decl.supports_mod_avd is True
+
+
 def test_api_routes_use_plugin_namespace():
     paths = {route.path for route in Plugin().api_router.routes}
     assert "/api/plugin/maaend_adapter/maaend/options" in paths

@@ -299,11 +299,12 @@ async def test_bound_game_options_and_save_follow_controller(
     class Game(BaseModel):
         info: GameInfo
 
-    win, launcher, emulator = [uuid4() for _ in range(3)]
+    win, launcher, emulator, avd = [uuid4() for _ in range(4)]
     targets = {
         win: Game(info=GameInfo(name="win", type="client")),
         launcher: Game(info=GameInfo(name="hypergryph_launcher", type="client")),
         emulator: Game(info=GameInfo(name="mumu", type="emulator")),
+        avd: Game(info=GameInfo(name="avd", type="emulator")),
     }
 
     class Games(dict):
@@ -375,9 +376,10 @@ async def test_bound_game_options_and_save_follow_controller(
         script.validate_update({"game_settings": {"controller_type": "ADB"}})
     )
     assert script.game.game_id == "-"
-    assert options(user) == {"-", "@parent", str(emulator)}
+    assert options(user) == {"-", "@parent", str(emulator), str(avd)}
     await select(script, emulator)
-    assert options(user) == {"-", "@parent", str(emulator)}
+    # 模拟器可另选实例，因此账号仍能选托管的同一模拟器。
+    assert options(user) == {"-", "@parent", str(emulator), str(avd)}
     assert script.game.expect is None
     await script.update(
         script.validate_update({"Run": {"account_transition_method": "ExitEmulator"}})
