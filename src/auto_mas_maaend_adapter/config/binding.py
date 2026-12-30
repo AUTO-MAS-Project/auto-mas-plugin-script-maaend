@@ -6,19 +6,22 @@ from uuid import UUID
 
 from auto_mas_core import (
     AccountGameBinding,
-    DualKeyCollection,
     GameBinding,
-    GameEntry,
     UiVisibility,
     config_manager,
     ui,
 )
 from auto_mas_core.execution_session import is_worker
-from auto_mas_core.host.config import ConfigGroup, NodeState, Virtual
-from auto_mas_core.host.config_errors import ReportableError
-from auto_mas_core.host.core import Config, GameManager
+from auto_mas_core.host.config import (
+    ConfigGroup,
+    NodeState,
+    RefDeleteAction,
+    Virtual,
+    ref,
+)
+from auto_mas_core.host.core import GameManager
 from maafw_interface.host.device_state import bound_game
-from pydantic import Field, ValidationInfo, field_validator
+from pydantic import Field, TypeAdapter, ValidationInfo, field_validator
 
 PC = "Win32-Front"
 PC_CHANNELS = {"CN", "Bilibili", "Global", "TapTap", "Steam", "Epic"}
@@ -26,7 +29,7 @@ ANDROID = {"ADB", "CloudADB"}
 
 
 def compatible(controller, game, device_id=None):
-    if game is None:
+    if game is None or (device_id is not None and device_id not in game.devices):
         return False
     if controller == PC:
         # 多游戏启动器沿用旧版终末地的稳定设备编号 client。设备名称可翻译，不能用作标识。
@@ -55,6 +58,11 @@ def compatible(controller, game, device_id=None):
 
 def validate_device(script, account, device):
     """按已锁定的两级配置核实本轮授权。"""
+    binding = account.game
+    if binding.game_id == "@parent":
+        binding = default_binding(script)
+    if device is None and binding.game_id != "-" and binding.device_id != "-":
+        raise ValueError("账号绑定的设备已失效，请恢复设备或重新选择")
     entry = bound_game(script, account, device)
     if entry is None:
         raise ValueError("请在账号设置中选择游戏和设备，或继承托管")
@@ -94,10 +102,29 @@ class ScriptTarget(GameBinding):
     _check_game = field_validator("game_id")(_check_target)
 
 
-class DeviceChoice(ConfigGroup):
-    """保存用户选择。分身取得设备授权之前，游戏集合尚未挂载，不能用 ref 重置 ID。"""
+async def clear_deleted_game(entry, event):
+    """由游戏外键在删除事务中一并清空显式选择，继承账号保留 @parent。"""
+    await entry.update(
+        type(entry).model_validate(
+            {"selection": {"game_id": "-", "device_id": "-", "unavailable_reason": ""}}
+        ),
+        check_visibility=False,
+    )
 
-    game_id: UUID | Literal["-", "@parent"] = Field(default="-", description="游戏目标")
+
+class DeviceChoice(ConfigGroup):
+    """游戏使用宿主外键，设备保留原 UID 以便同编号恢复。"""
+
+    game_id: Annotated[
+        UUID | Literal["-", "@parent"],
+        ref(
+            "games",
+            allow_values=("@parent",),
+            display_field="info.name",
+            on_delete=RefDeleteAction.CUSTOM,
+            on_delete_callback=clear_deleted_game,
+        ),
+    ] = Field(default="-", description="游戏目标")
     device_id: UUID | Literal["-"] = Field(default="-", description="实例 / 设备")
     unavailable_reason: Annotated[
         str,
@@ -110,7 +137,19 @@ class DeviceChoice(ConfigGroup):
         ),
     ] = ""
 
-    _check_game = field_validator("game_id")(_check_target)
+    @field_validator("game_id", mode="wrap")
+    @classmethod
+    def _game_target(cls, value, handler, info: ValidationInfo):
+        entry = (info.context or {}).get("entry")
+        # v2 在分身本地激活快照，此时账号的游戏尚未挂载。v3 受管配置只在宿主校验。
+        if (
+            entry is not None
+            and entry.activation_state == NodeState.INITIALIZING
+            and is_worker()
+        ):
+            return TypeAdapter(UUID | Literal["-", "@parent"]).validate_python(value)
+        _check_target(value, info)
+        return handler(value)
 
     @field_validator("device_id")
     @classmethod
@@ -125,7 +164,7 @@ class DeviceChoice(ConfigGroup):
             or entry.activation_state == NodeState.INACTIVE
         ):
             return value
-        # 新建账号也可能与厂商删除并发。由标准绑定校验设备归属与可用性。
+        # 使用宿主现有的归属校验，允许盘上保留暂时消失的设备。
         GameBinding.model_validate(
             {"game_id": uid, "device_id": value}, context=info.context
         )
@@ -168,69 +207,6 @@ async def normalize_choice(sender, event):
         changed = True
     if changed:
         await sender.commit()
-
-
-def _missing_choice(games, game_id, device_id):
-    if game_id in ("-", "@parent"):
-        return None
-    game = games.get(game_id)
-    if game is None:
-        return {"game_id": "-", "device_id": "-", "unavailable_reason": ""}
-    if device_id != "-" and device_id not in game.devices:
-        return {"device_id": "-", "unavailable_reason": "所绑定的设备实例已删除"}
-    return None
-
-
-def restore_choice(data):
-    """托管和账号在游戏集合之后激活。分身只载入部分游戏，不能以此判定删除。"""
-    selection = data.get("selection")
-    if not isinstance(selection, dict) or is_worker():
-        return
-    games = Config.GameConfig
-    if games.activation_state != NodeState.ACTIVE:
-        return
-    choice = DeviceChoice.model_validate(selection)
-    if patch := _missing_choice(games, choice.game_id, choice.device_id):
-        selection.update(patch)
-
-
-def watch_selections(games, scripts):
-    """在删除事务中保护插件保存的选择，包括没有账号继承的 PC 默认设备。"""
-    from .script import MaaEndConfig
-
-    async def changed(sender, event):
-        if is_worker() or event.kind not in ("add", "remove"):
-            return
-        if sender is games:
-            game_id, device_id = event.uid, None
-        else:
-            game = sender.parent
-            if not isinstance(game, GameEntry) or game.parent is not games:
-                return
-            game_id, device_id = game.uid, event.uid
-        for script in scripts.values():
-            if not isinstance(script, MaaEndConfig):
-                continue
-            for owner in (script, *script.users.values()):
-                choice = owner.selection
-                if choice.game_id != game_id or (
-                    device_id is not None and choice.device_id != device_id
-                ):
-                    continue
-                source = f"托管「{script.info.name}」"
-                if owner is not script:
-                    source += f"的账号「{owner.info.name}」"
-                target = "游戏目标" if device_id is None else "设备"
-                raise ReportableError(f"{target}仍被{source}引用，请先解除绑定")
-
-    games.connect(changed)
-    DualKeyCollection.connect(changed)
-
-    def disconnect():
-        DualKeyCollection.disconnect(changed)
-        games.disconnect(changed)
-
-    return disconnect
 
 
 def filter_games(hints, script, *, user=None):

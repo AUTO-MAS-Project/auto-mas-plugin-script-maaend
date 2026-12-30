@@ -45,7 +45,7 @@ from auto_mas_core.host.config_types import (
 from auto_mas_core.host.models_config_shared import none_as
 from pydantic import Field, model_validator
 
-from .binding import PC, DeviceChoice, ScriptTarget, normalize_choice, restore_choice
+from .binding import PC, DeviceChoice, ScriptTarget, normalize_choice
 from .user import MaaEndUserConfig
 
 MaaEndInstallPath = Annotated[
@@ -337,7 +337,6 @@ class MaaEndConfig(ScriptEntry):
 
     async def _activate_from_payload(self, payload, *, regenerate_uuids=False):
         data = type(self).normalize_payload(payload)
-        restore_choice(data)
         await super()._activate_from_payload(data, regenerate_uuids=regenerate_uuids)
 
     users: ConfigCollection[MaaEndUserConfig] = collection(MaaEndUserConfig)

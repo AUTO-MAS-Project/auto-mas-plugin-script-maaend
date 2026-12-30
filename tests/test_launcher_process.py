@@ -172,9 +172,10 @@ async def test_bound_client_uses_only_device(tmp_path, monkeypatch):
         GameManager, "game_type_key", lambda game: "hypergryph_launcher"
     )
     game = SimpleNamespace(
+        devices={"client": SimpleNamespace(uid="client")},
         info=SimpleNamespace(
             type="client", channel="CN", path=tmp_path / "Endfield.exe"
-        )
+        ),
     )
     device = SimpleNamespace(
         open=AsyncMock(), control=SimpleNamespace(config=game), device_uid="client"

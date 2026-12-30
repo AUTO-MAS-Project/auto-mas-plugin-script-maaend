@@ -75,7 +75,6 @@ from .binding import (
     DeviceChoice,
     default_binding,
     normalize_choice,
-    restore_choice,
 )
 from .plan import MaaEndPlanConfig
 
@@ -178,12 +177,12 @@ class MaaEndUserConfig(UserEntry):
 
     def _effective_binding(self):
         script = self.parent.parent if self.parent is not None else None
-        if (
-            script is not None
-            and script.game_settings.controller_type == PC
-            and self.selection.game_id == "@parent"
-        ):
-            return script.selection
+        if script is not None and self.selection.game_id == "@parent":
+            if script.game_settings.controller_type == PC:
+                return script.selection
+            # 旧宿主清空默认游戏时会改写所有 @parent。只投影空值，保留真实继承选择。
+            if script.game.game_id == "-":
+                return script.game
         return self.selection
 
     @virtual_field("game.game_id")
@@ -742,7 +741,6 @@ class MaaEndUserConfig(UserEntry):
     async def _activate_from_payload(self, payload, *, regenerate_uuids=False):
         """先迁移历史载荷，再交给配置框架激活节点与嵌套集合。"""
         data = type(self).normalize_payload(payload)
-        restore_choice(data)
         script = self.parent.parent if self.parent is not None else None
         # 仅对新建且未指明选择的账号沿用宿主默认继承。显式的“-”也必须保留。
         if (

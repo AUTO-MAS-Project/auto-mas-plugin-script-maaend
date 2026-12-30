@@ -109,7 +109,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
     maintenance_message = "终末地正在维护"
 
     def _awaiting_account_game(self, user_config: MaaEndUserConfig) -> bool:
-        """分身首次挂载前引用可能失效，归还设备后也可能只剩无授权的快照。"""
+        """分身只能在取得游戏授权后查验控制器和渠道。"""
         from .config.binding import PC, compatible
 
         uid = user_config.game.game_id
@@ -508,14 +508,15 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
 
     def _check_game_binding(self) -> str | None:
         script_config = self.script_config
-        from .config.binding import PC, compatible, default_binding
+        from .config.binding import compatible, default_binding
 
-        if script_config.game_settings.controller_type == PC and self.device is None:
+        # 默认设备缺失时仍有账号可以独立订阅，交给各账号在派发后校验。
+        if self.device is None:
             return None
         binding = default_binding(script_config)
         if binding.unavailable_reason:
             return f"{binding.unavailable_reason}，请重新选择托管游戏设备"
-        if self.device is None or binding.game_id == "-" or binding.device_id == "-":
+        if binding.game_id == "-" or binding.device_id == "-":
             return "请先在托管设置中选择游戏和设备"
         game = self.device.control.config
         if (

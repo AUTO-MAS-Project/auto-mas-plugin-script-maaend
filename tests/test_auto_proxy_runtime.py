@@ -275,17 +275,14 @@ async def test_shared_launcher_only_offers_and_accepts_endfield(
 
 
 @pytest.mark.parametrize("controller", ["Win32-Front", "ADB"])
-async def test_account_reference_rejects_removal_until_rebound(
+async def test_account_device_recovers_and_game_removal_clears_explicit_choices(
     installation, isolated_host, monkeypatch, controller
 ):
-    from app.core import GameManager
-
-    from auto_mas_maaend_adapter.config.binding import watch_selections
+    from auto_mas_maaend_adapter.config.binding import validate_device
 
     runner = await _build_task(installation, [{}, {}], controller=controller)
     script, game = runner.script_config, runner._test_game
     games = config_manager.get_collection("games")
-    monkeypatch.setattr(isolated_host, "ScriptConfig", {script.uid: script})
     monkeypatch.setattr(isolated_host, "GameConfig", games)
     inherited, explicit = script.users.values()
     index = "client" if controller == "Win32-Front" else "1"
@@ -297,41 +294,26 @@ async def test_account_reference_rejects_removal_until_rebound(
     default = script.selection if controller == "Win32-Front" else script.game
     original = default.device_id
     assert original != device
-    GameManager.create_control(config=game, control_class=BoundaryControl)
-    disconnect = watch_selections(games, isolated_host.ScriptConfig)
-    try:
-        game.devices.remove(device)
-        with pytest.raises(ConfigAggregateError, match="引用"):
-            await game.devices.commit()
-        assert device in game.devices
-        assert explicit.game.device_id == explicit.selection.device_id == device
-        assert explicit.game.unavailable_reason == ""
-        await explicit.update(
-            explicit.validate_update({"selection": {"game_id": "@parent"}})
-        )
-        game.devices.remove(device)
-        await game.devices.commit()
-        restored = game.devices.add(GameDeviceEntry, payload=payload)
-        await game.devices.commit()
-    finally:
-        disconnect()
-    assert restored == device
-    assert inherited.selection.game_id == explicit.selection.game_id == "@parent"
+    game.devices.remove(device)
+    await game.devices.commit()
+    assert explicit.game.device_id == explicit.selection.device_id == device
     assert default.device_id == original
-    assert explicit.selection.device_id == "-"
-    await explicit.update(
-        explicit.validate_update({"selection": {"game_id": str(game.uid)}})
-    )
-    assert explicit.game.device_id == "-"
+    with pytest.raises(ValueError, match="设备已失效"):
+        validate_device(script, explicit, None)
+    restored = game.devices.add(GameDeviceEntry, payload=payload)
+    await game.devices.commit()
+    assert restored == explicit.game.device_id == device
+    games.remove(game.uid)
+    await games.commit()
+    assert (default.game_id, default.device_id) == ("-", "-")
+    assert (explicit.selection.game_id, explicit.selection.device_id) == ("-", "-")
+    assert inherited.selection.game_id == "@parent"
 
 
 @pytest.mark.parametrize("whole_game", [False, True])
-async def test_unused_pc_default_still_rejects_deletion(
+async def test_unused_pc_default_keeps_only_missing_device_uid(
     installation, isolated_host, monkeypatch, whole_game
 ):
-    """即使没有继承账号、标准 game 为空，默认选择也必须独立保护目标。"""
-    from auto_mas_maaend_adapter.config.binding import watch_selections
-
     runner = await _build_task(installation, [])
     games = config_manager.get_collection("games")
     monkeypatch.setattr(isolated_host, "GameConfig", games)
@@ -340,40 +322,27 @@ async def test_unused_pc_default_still_rejects_deletion(
     collection, uid = (games, game.uid) if whole_game else (game.devices, device)
     assert script.game.game_id == "-"
     saved = await script.to_dict()
-    disconnect = watch_selections(games, {script.uid: script})
+    ticket = await script.lock_s()
     try:
-        ticket = await script.lock_x(cascade=False)
-        try:
-            collection.remove(uid)
-            with pytest.raises(ConfigAggregateError, match="引用"):
-                await collection.commit()
-        finally:
-            await script.unlock(ticket)
-        assert uid in collection and await script.to_dict() == saved
         collection.remove(uid)
-        with pytest.raises(ConfigAggregateError, match="引用"):
-            await collection.commit()
-        assert uid in collection and await script.to_dict() == saved
-        script.selection.device_id = "-"
-        await script.commit()
         if whole_game:
-            games.remove(game.uid)
-            with pytest.raises(ConfigAggregateError, match="引用"):
-                await games.commit()
-            script.selection.game_id = "-"
-            await script.commit()
+            with pytest.raises(ConfigAggregateError):
+                await collection.commit()
+            assert uid in collection and await script.to_dict() == saved
+        else:
+            await collection.commit()
+    finally:
+        await script.unlock(ticket)
+    if whole_game:
         collection.remove(uid)
         await collection.commit()
-        assert uid not in collection
-    finally:
-        disconnect()
-
-    # 旧存档若在加载前已丢失目标，仍按失效配置处理。
+    assert uid not in collection
     copy = MaaEndConfig.build(payload=saved)
     await copy.activate()
-    assert copy.selection.device_id == "-"
-    assert copy.selection.game_id == ("-" if whole_game else game.uid)
-    assert bool(copy.selection.unavailable_reason) != whole_game
+    for entry in (script, copy):
+        assert entry.selection.game_id == ("-" if whole_game else game.uid)
+        assert entry.selection.device_id == ("-" if whole_game else device)
+        assert entry.selection.unavailable_reason == ""
 
 
 def _write_queue(root, runner, enabled=TASK_NAMES[:-1], *, use_native=False):
@@ -1817,7 +1786,7 @@ async def test_first_session_dispatch_checks_mounted_game_maintenance(
         entry.selection.game_id = game.uid
         entry.selection.device_id = independent.device_uid
         await entry.commit()
-        yield
+        yield game.uid, independent.device_uid
 
     runner.account_game_scope = mount
     acquire = AsyncMock(return_value=(independent.ticket, independent))
@@ -1870,7 +1839,10 @@ async def test_session_rechecks_maintenance_after_reacquiring_independent_game(
             first.selection.device_id = independent.device_uid
             await first.commit()
         try:
-            yield
+            if user.info.user_id in (str(first.uid), str(last.uid)):
+                yield game.uid, independent.device_uid
+            else:
+                yield runner._test_game.uid, runner.script_config.selection.device_id
         finally:
             leased = False
 
@@ -2125,6 +2097,44 @@ async def test_only_independent_account_skips_default_update(
     )
 
 
+async def test_missing_android_default_only_blocks_inheriting_account(
+    installation, runtime, monkeypatch
+):
+    from app.core import GameManager
+    from app.task import user_expander
+
+    account = {"Info": {"IfQuickConfig": False}}
+    runner = await _build_task(installation, [account, account], controller="ADB")
+    _write_queue(installation, runner, ("ProtocolSpace",))
+    script, game = runner.script_config, runner._test_game
+    missing = script.game.device_id
+    other = game.devices.add(GameDeviceEntry, payload={"info": {"index": "1"}})
+    await game.devices.commit()
+    inherited, explicit = script.users.values()
+    explicit.selection.game_id = game.uid
+    explicit.selection.device_id = other
+    await explicit.commit()
+    game.devices.remove(missing)
+    await game.devices.commit()
+    emulator = _bound_emulator(runner, monkeypatch)
+    independent, runner.device = runner.device, None
+    assert independent.device_uid == other
+    acquire = AsyncMock(return_value=(independent.ticket, independent))
+    monkeypatch.setattr(user_expander, "acquire_configured_device", acquire)
+    monkeypatch.setattr(GameManager, "unsubscribe", AsyncMock())
+
+    await asyncio.wait_for(runner.run(), timeout=8)
+
+    failed, completed = runner.script_info.user_list
+    assert failed.status == "异常" and "设备已失效" in failed.result
+    assert inherited.selection.game_id == "@parent" and script.game.device_id == missing
+    assert completed.status == "完成"
+    assert len(runtime.launches) == 1
+    emulator.open.assert_awaited_once()
+    acquire.assert_awaited_once()
+    assert acquire.await_args.args[0] is explicit
+
+
 async def test_android_failed_handoff_restarts_instance(
     installation, runtime, monkeypatch
 ):
@@ -2288,13 +2298,17 @@ async def test_pc_dispatch_uses_account_projection_and_releases_before_channel_s
     )
     assert _export_task_input(independent)["selection"]["game_id"] == str(other.uid)
     assert _export_task_input(script)["selection"]["game_id"] == str(default[0])
-    from app.execution_session.projection import runtime_paths
+    from app.execution_session import projection
 
-    for owner in (script, independent):
-        assert all(
-            group not in ("game", "selection")
-            for group, _ in runtime_paths(owner, _export_task_input(owner))
-        )
+    # v2 用白名单回传快照增量，v3 直接通过宿主配置事务读写。
+    if hasattr(projection, "runtime_paths"):
+        for owner in (script, independent):
+            assert all(
+                group not in ("game", "selection")
+                for group, _ in projection.runtime_paths(
+                    owner, _export_task_input(owner)
+                )
+            )
     persisted = await script.to_dict()
     copy = MaaEndConfig.build(payload=persisted)
     await copy.activate()

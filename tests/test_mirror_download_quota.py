@@ -323,6 +323,48 @@ async def _real_task(
     return task, entry, settings, script
 
 
+@pytest.fixture
+def worker_mirror():
+    """v2 使用本地快照，v3 在独立事件循环中接入宿主配置事务。"""
+    from app.execution_session import mirror
+
+    if hasattr(mirror, "observe"):
+        yield None
+        return
+
+    import asyncio
+
+    from anyio.from_thread import start_blocking_portal
+    from app.execution_session.config_client import ConfigClient
+    from app.execution_session.config_host import ConfigSession
+
+    session = ConfigSession()
+    with start_blocking_portal() as portal:
+
+        class Bridge:
+            disconnected = False
+
+            def call_sync(self, method, data):
+                return portal.call(session.dispatch, method, data)
+
+            async def call(self, method, **data):
+                return await asyncio.wrap_future(
+                    portal.start_task_soon(session.dispatch, method, data)
+                )
+
+            def close_owner(self, epoch, owner):
+                portal.start_task_soon(
+                    session.dispatch,
+                    "cfg.close_owner",
+                    {"epoch": epoch, "owner": owner},
+                )
+
+        try:
+            yield session, ConfigClient(Bridge())
+        finally:
+            portal.call(session.close)
+
+
 async def _worker_inputs(p, entry, settings, script, monkeypatch):
     from app.execution_session import mirror
     from app.execution_session.remote_runner import (
@@ -349,7 +391,11 @@ async def _worker_inputs(p, entry, settings, script, monkeypatch):
     assert not worker_entry.program_update.mirror_chyan_cdk.strip()
     assert not worker_settings.Update.MirrorChyanCDK.strip()
 
-    task, worker_script = await mirror.restore(mirror.snapshot(script))
+    if p.worker_mirror is None:
+        task, worker_script = await mirror.restore(mirror.snapshot(script))
+    else:
+        session, client = p.worker_mirror
+        task, worker_script = mirror.restore(mirror.snapshot(script, session), client)
     worker = MaaEndExpander(worker_script, worker_entry)
     # 这里只验证安装交接，镜像测试不分配游戏设备。
     monkeypatch.setattr(worker, "_check_game_binding", lambda: None)
@@ -357,10 +403,11 @@ async def _worker_inputs(p, entry, settings, script, monkeypatch):
 
 
 @pytest.fixture
-def host_update(providers, monkeypatch):
+def host_update(providers, monkeypatch, worker_mirror):
     from auto_mas_maaend_adapter import expander
 
     p = providers
+    p.worker_mirror = worker_mirror
     (p.root / "MaaEnd.exe").write_bytes(b"fake executable")
     (p.root / "config").mkdir()
     (p.root / "config" / "mxu-MaaEnd.json").write_text("{}", encoding="utf-8")
@@ -502,7 +549,8 @@ async def test_host_records_actual_skip_without_update_and_worker_honors_it(
     task, worker = await _worker_inputs(p, entry, settings, script, monkeypatch)
     assert all(user.info.status == "跳过" for user in worker.script_info.users.values())
     updates = []
-    observer = mirror.observe(worker.script_info, updates.append)
+    if p.worker_mirror is None:
+        observer = mirror.observe(worker.script_info, updates.append)
     check = AsyncMock(
         side_effect=AssertionError("host already settled the actual task")
     )
@@ -512,15 +560,16 @@ async def test_host_records_actual_skip_without_update_and_worker_honors_it(
     assert worker.task_info is task and worker.script_info.info.status == "跳过"
     # The effective result has already been committed by the host. The worker
     # must not reset those statuses or erase the host's records on replay.
-    assert observer is not None
-    assert not [event for event in updates if event["type"] == "status"]
-    await mirror.apply(
-        script,
-        {
-            "type": "account_admission",
-            "admitted": worker.script_info._plugin_has_admitted_user,
-        },
-    )
+    event = {
+        "type": "account_admission",
+        "admitted": worker.script_info._plugin_has_admitted_user,
+    }
+    if p.worker_mirror is None:
+        assert observer is not None
+        assert not [change for change in updates if change["type"] == "status"]
+        await mirror.apply(script, event)
+    else:
+        mirror.apply(script, event)
     assert script.info.status == "跳过" and script._plugin_has_admitted_user is False
     assert all(user.info.status == "跳过" for user in script.users.values())
     if with_stale_account:
@@ -582,7 +631,7 @@ async def test_host_source_failure_keeps_verified_install_without_leaking_or_fal
 
 
 @pytest.fixture
-def staged_handoff(tmp_path, monkeypatch):
+def staged_handoff(tmp_path, monkeypatch, worker_mirror):
     """Use a real installation and ZIP, with only release transport/Windows stubbed."""
     import json
     from zipfile import ZipFile
@@ -649,6 +698,7 @@ def staged_handoff(tmp_path, monkeypatch):
     monkeypatch.setattr(expander.Publisher, "send", AsyncMock())
     return SimpleNamespace(
         root=root,
+        worker_mirror=worker_mirror,
         workspace=installer.workspace(root),
         old=old,
         next_exe=next_exe,

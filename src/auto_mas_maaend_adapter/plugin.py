@@ -40,7 +40,6 @@ from auto_mas_core.adapters.script import (
 from fastapi import APIRouter
 
 from .config import MaaEndConfig, MaaEndPlanConfig, MaaEndUserConfig
-from .config.binding import watch_selections
 from .config_service import MaaEndConfigService
 from .expander import MaaEndExpander
 from .panel_api import PLUGIN_ID
@@ -161,10 +160,7 @@ class Plugin(ScriptAdapterPlugin):
         Config.ScriptConfig.connect(on_collection, kind="reload_type")
         MaaEndConfig.connect(on_script_change, kind="set")
 
-        stop_watching = watch_selections(Config.GameConfig, Config.ScriptConfig)
-
         def disconnect() -> None:
-            stop_watching()
             Config.ScriptConfig.disconnect(on_collection, phase="both", kind="add")
             Config.ScriptConfig.disconnect(on_collection, kind="reload_type")
             MaaEndConfig.disconnect(on_script_change, kind="set")

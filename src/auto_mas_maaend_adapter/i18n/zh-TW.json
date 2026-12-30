@@ -178,7 +178,6 @@
   "plugins.maaend_adapter.panel.importConfigConfirm": "將讀取 MaaEnd 目前原生設定並覆蓋目前託管基礎設定，是否繼續？",
   "plugins.maaend_adapter.panel.importConfirm": "從 MaaEnd 安裝目錄匯入配置並替換目前共享或獨立配置？",
   "plugins.maaend_adapter.panel.importDone": "已匯入 MaaEnd 配置。",
-  "plugins.maaend_adapter.panel.win32Only": "目前控制器應使用 MaaEnd 原生配置。",
   "plugins.maaend_adapter.config.info.id.tip": "用於切換帳號，官服輸入手機號，按帳號末四位匹配，無需切換則留空",
   "plugins.maaend_adapter.config.info.password.tip": "帳號密碼僅用於儲存以防遺忘",
   "plugins.maaend_adapter.panel.servers": "目前安裝的伺服器選項",
