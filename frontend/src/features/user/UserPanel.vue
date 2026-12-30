@@ -94,12 +94,6 @@ const stopRewardGuard = panel.registerBeforeLeave?.(
 )
 onScopeDispose(() => stopRewardGuard?.())
 const cloudWeb = computed(() => context.value?.controller === 'CloudWeb')
-const supported = computed(
-  () =>
-    !!resources.value &&
-    !!context.value &&
-    (cloudWeb.value || resources.value.controllerTypes[context.value.controller] === 'Win32')
-)
 const cloudWebTasks = computed(() => new Set(resources.value?.cloudWebTasks))
 
 function canConfigureTask(name: string) {
@@ -151,7 +145,7 @@ const active = computed(() => {
   return keys.includes(selectedGroupKey.value) ? selectedGroupKey.value : keys[0]
 })
 const showTaskConfig = computed(() =>
-  Boolean(context.value && info.value.if_quick_config && supported.value && active.value)
+  Boolean(context.value && info.value.if_quick_config && active.value)
 )
 const showImport = computed(() => Boolean(context.value?.path && canImportNative.value))
 const selectedGroup = computed(() => visibleTaskGroups.value.find(item => item.group === active.value))
@@ -304,7 +298,6 @@ function saveProtocol(field: string, next: ConfigValue) {
     <div class="maaend-config-source">
       <ConfigSourceBlock
         :panel="panel"
-        :quick-config-readonly="!supported && !info.if_quick_config"
         :base-binding="{ group: 'info', field: 'mode' }"
         :quick-config-binding="{ group: 'info', field: 'if_quick_config' }"
       />
@@ -329,7 +322,6 @@ function saveProtocol(field: string, next: ConfigValue) {
       <a-alert v-if="status" type="success" show-icon closable :message="status" @close="status = ''" />
       <a-spin v-if="loading" />
       <a-alert v-else-if="context && !context.path" type="info" show-icon :message="t('chooseInstall')" />
-      <a-alert v-else-if="resources && !supported" type="warning" show-icon :message="t('win32Only')" />
       <a-alert v-if="cloudWeb" type="info" show-icon :message="t('cloudWebAccountHint')" />
 
       <SectionCard v-if="showTaskConfig" variant="plain" :title="t('taskConfiguration')">
