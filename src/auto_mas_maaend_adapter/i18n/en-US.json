@@ -178,7 +178,6 @@
   "plugins.maaend_adapter.panel.importConfigConfirm": "This will read MaaEnd's current native config and overwrite the active managed base config. Continue?",
   "plugins.maaend_adapter.panel.importConfirm": "Import from the MaaEnd installation and replace the current shared or per-account configuration?",
   "plugins.maaend_adapter.panel.importDone": "MaaEnd configuration imported.",
-  "plugins.maaend_adapter.panel.win32Only": "Use the MaaEnd native settings for this controller.",
   "plugins.maaend_adapter.config.info.id.tip": "Used to switch accounts. On CN servers enter the phone number. The last four digits are used for matching. Leave empty if you do not switch.",
   "plugins.maaend_adapter.config.info.password.tip": "The account password is stored for reference only",
   "plugins.maaend_adapter.panel.servers": "Servers available in this installation",
