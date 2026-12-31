@@ -27,32 +27,43 @@
 }
 -->
 
-# MaaEnd Adapter
+<h1 align="center">AUTO-MAS · MaaEnd 专项</h1>
 
-AUTO-MAS 的 MaaEnd 专项适配插件，把 MaaEnd 接入 AUTO-MAS 的托管、账号、计划与执行体系。
+<p align="center">通过 MaaEnd 托管《明日方舟：终末地》。</p>
 
-MaaEnd 是《明日方舟：终末地》的 MaaFramework PI V2 项目，外置图形界面由 MXU 承载。
-专项负责安装目录、脚本配置、程序更新、备份恢复、日志和通知。游戏内操作和切换账号由上游执行。
+<p align="center">
+  <a href="https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-maaend/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/AUTO-MAS-Project/auto-mas-plugin-script-maaend?style=flat-square"></a>
+  <a href="https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-maaend/forks"><img alt="Forks" src="https://img.shields.io/github/forks/AUTO-MAS-Project/auto-mas-plugin-script-maaend?style=flat-square"></a>
+  <a href="https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-maaend/commits/main"><img alt="最近提交" src="https://img.shields.io/github/last-commit/AUTO-MAS-Project/auto-mas-plugin-script-maaend?style=flat-square"></a>
+  <a href="https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-maaend/graphs/contributors"><img alt="贡献人数" src="https://img.shields.io/github/contributors/AUTO-MAS-Project/auto-mas-plugin-script-maaend?style=flat-square"></a>
+  <a href="https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-maaend/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/AUTO-MAS-Project/auto-mas-plugin-script-maaend/ci.yml?style=flat-square"></a>
+  <a href="https://pypi.org/project/auto-mas-maaend-adapter/"><img alt="PyPI" src="https://img.shields.io/pypi/v/auto-mas-maaend-adapter?style=flat-square"></a>
+  <a href="https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-maaend/blob/main/LICENSE"><img alt="许可证" src="https://img.shields.io/github/license/AUTO-MAS-Project/auto-mas-plugin-script-maaend?style=flat-square"></a>
+</p>
 
-## 功能
+<!-- maintainers:start -->
+**主要负责人**　[@ClozyA](https://github.com/ClozyA)
+<!-- maintainers:end -->
 
-- 在托管的「游戏管理」中选择鹰角启动器下的终末地设备或安卓模拟器及设备。手动添加鹰角启动器时，两款游戏的客户端路径都可留空，刷新设备后即可选择终末地。账号可以继承托管设备，也能固定选择同一设备或其他兼容设备。修改默认设备只影响继承账号。删除整个游戏目标会清空对应的显式选择，继承关系保留。支持保留设备绑定的宿主在设备消失时仅阻止使用该设备的账号，重新发现同编号设备后自动恢复。PC 托管按账号依次切换渠道，先归还旧设备再申请新设备。暂不支持云终末地网页端。
-- PC 端由鹰角插件负责游戏更新、启动和关闭。一个启动器实例只对应一个渠道，共用启动器的两款游戏分别显示为设备。托管插件仅选择终末地设备，按设备所属实例确认渠道，账号无需再选服务器。
-- 仅当本轮有可运行账号使用默认设备时，托管插件才会在预下载复查时临时订阅该设备。整组维护或只选独立设备时跳过默认设备预更新。正式派发时重新订阅，未预更新的设备由对应账号在准备时更新。同一轮复用同一设备的结果。更新失败只影响该设备上的账号。不支持独立更新的渠道在启动时交给平台或启动器处理。请配套更新宿主和鹰角插件。
-- 账号：共享、独立、原生三种配置来源，支持账号切换与配置写回。
-- 计划：周计划、任务选项、难度、采集与理智配置。
-- 专项接管 MaaEnd 程序更新。客户端的手动更新入口位于鹰角游戏适配插件。
-- 备份恢复：MAS 账号配置与 MaaEnd 原生 `config/` 的归档、预览、恢复。
-- 运行：日志采集、失败截图、通知、奖励与库存统计。
-- 桌面分身：Win32 控制器的托管可保存「单独启动时使用的 Windows 会话」
-  （`execution_session.target` 取 `main` / `child_session`），队列仍按整条派发。
-  历史会话配置由宿主迁移，托管模型不以旧 `Run.ExecutionSession` 覆盖当前选择。
+## 功能介绍
 
-## 环境
+在托管中选择鹰角插件下的终末地设备或安卓模拟器。每个账号可以继承托管的默认设备，也能固定选择任一兼容设备。修改默认设备只影响选择继承的账号。你可以安排周计划、采集和理智使用，查看奖励、库存、日志与失败截图。暂不支持云终末地网页端。
 
-- Python 3.12。
-- 已安装的 MaaEnd（MXU）及其 `config/mxu-MaaEnd.json`。
-- 游戏、模拟器、窗口与账号切换相关功能需要 Windows；配置读写与单元测试可在 Linux 运行。
+MaaEnd 脚本程序通过 MXU 执行游戏内操作和账号切换。托管插件管理脚本程序更新、账号配置和备份。鹰角插件负责 PC 游戏的更新、启动和关闭。
+
+## 首次使用
+
+1. 在 Windows 上准备好 MaaEnd 和 MXU，确认安装目录中有 `config/mxu-MaaEnd.json`。
+2. 启用 MaaEnd 专项，新建托管，在「游戏管理」中选好游戏和设备。
+3. 为账号选择共享、独立或原生配置，设置任务并运行一次。备份可用于预览和恢复账号配置及原生 `config/` 目录。
+
+### PC 设备与游戏更新
+
+请配套更新宿主、鹰角插件和托管插件。每个启动器实例只对应一个发行渠道。共用启动器的两款游戏会分别显示为设备，托管插件只列出终末地设备，账号无需重复选择渠道。切换渠道时，托管插件会先归还旧设备，再申请新设备。
+
+本轮有可运行账号使用默认设备时，托管插件会在预下载阶段临时订阅该设备并检查游戏更新。正式运行时会重新订阅，未检查的设备在对应账号开始前检查。同一轮复用同一设备的更新结果，更新失败只影响使用该设备的账号。不支持独立更新的渠道由平台或启动器在启动时处理。手动更新入口在设备的「更多」菜单中。
+
+删除整个游戏会清空指向它的显式选择，账号的继承设置保留。支持保留设备绑定的宿主只会阻止使用失效设备的账号运行。同一游戏实例重新发现同编号设备后，绑定自动恢复。
 
 ### 账号切换与游戏管理
 
@@ -60,11 +71,6 @@ MAS 负责启动与关闭游戏。新托管默认在切换账号时重启游戏�
 使用模拟器时，重启游戏只重启实例内的应用，重启模拟器则重启整个实例。
 
 托管正常结束会关闭游戏或整个模拟器实例。手动停止默认保留游戏，可在「游戏管理」中改为关闭。
-
-## 安装
-
-请在已迁移 MaaEnd 的 AUTO-MAS 中通过插件中心安装 `auto-mas-maaend-adapter`。
-插件 ID 为 `maaend_adapter`，本轮面向 `auto-mas-core==5.10.0b2.dev6`。只依赖公共解析库 `auto-mas-maafw-interface==0.5.1`，由 MXU 运行计划。
 
 ### 恢复接管前的配置
 
@@ -75,12 +81,23 @@ MAS 负责启动与关闭游戏。新托管默认在切换账号时重启游戏�
 新版读取旧托管、账号和计划后，只保存小写下划线格式。要还原首次接管前的 `v2.2` 数据，退出新版并另存
 当前三份文件，再从 `legacy-maaend-plugin/` 把同名文件复制回 `config/`。
 
-## 目录
+## 问题反馈
+
+遇到问题或有功能建议，请前往 [AUTO-MAS 主仓 Issues](https://github.com/AUTO-MAS-Project/AUTO-MAS/issues) 反馈。
+
+## 参与贡献
+
+先阅读[插件开发与调试](https://doc.auto-mas.top/developer/plugins/fundamentals/develop.html)。插件源码位于 [src](https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-maaend/tree/main/src)，SDK 和第三方依赖见 [pyproject.toml](https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-maaend/blob/main/pyproject.toml)。历次更新见[更新日志](https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-maaend/blob/main/CHANGELOG.md)。
+
+<details>
+<summary>开发、测试与发布说明</summary>
+
+### 目录
 
 ```text
 src/auto_mas_maaend_adapter/
 ├── plugin.py              # 插件入口与生命周期
-├── script_api.py          # /api/scripts/maaend/* 路由
+├── api.py                 # /api/scripts/maaend/* 路由
 ├── auto_proxy.py          # MaaEnd 任务执行与账号切换
 ├── expander.py            # 托管级编排
 ├── config_service.py      # 动态选项和日志包服务
@@ -94,7 +111,7 @@ src/auto_mas_maaend_adapter/
 └── tools/                 # 安装更新、备份恢复、日志包与切号参数检查
 ```
 
-## 构建
+### 构建
 
 使用 `uv` 调用 Setuptools 构建。
 
@@ -107,7 +124,7 @@ uv build --wheel         # 只生成 wheel
 产物在 `dist/`。`auto-mas-core` 由 AUTO-MAS 宿主在运行时以合成发行版提供，不是 PyPI 包，
 所以本仓库不生成 `uv.lock`，也不建议直接 `uv sync`。
 
-## 发布
+### 发布
 
 CI、演练和发布按插件声明的 `auto-mas-core` 依赖匹配主仓 SDK 标签。手动运行 `publish.yml` 可在 Windows 和 Linux 上严格验收，不会上传 PyPI。
 
@@ -125,17 +142,16 @@ CI、演练和发布按插件声明的 `auto-mas-core` 依赖匹配主仓 SDK �
 发版时将本版说明从 `未发布` 移到 [CHANGELOG.md](CHANGELOG.md) 的 `## [版本] - YYYY-MM-DD`
 小节。插件市场按 PyPI 发行版本收录更新日志。
 
-## 开发与测试
+### 开发与测试
 
-单元测试使用已包含 MaaEnd 迁移的 AUTO-MAS 源码。即使该源码还显示 `v5.10.0-beta.1`，
-测试仍可直接引用源码提供的接口。以下命令从插件仓库运行，并把测试数据放在临时目录。
+单元测试使用与插件依赖匹配的 AUTO-MAS 源码。以下命令从插件仓库运行，并把测试数据放在临时目录。
 
 ```bash
 host=/path/to/AUTO-MAS
 adapter="$(pwd)"
 test_dir="$(mktemp -d -t maaend-adapter-tests-XXXXXX)"
 UV_PROJECT_ENVIRONMENT="$test_dir/.venv" uv sync --project "$host" --locked --group dev
-uv pip install --python "$test_dir/.venv/bin/python" "auto-mas-maafw-interface==0.5.1"
+uv pip install --python "$test_dir/.venv/bin/python" "auto-mas-maafw-interface==0.5.4"
 (cd "$test_dir" && AUTO_MAS_HOST_SOURCE="$host" \
   "$test_dir/.venv/bin/python" -m pytest -q "$adapter/tests")
 "$test_dir/.venv/bin/ruff" check src tests
@@ -146,6 +162,33 @@ uv pip install --python "$test_dir/.venv/bin/python" "auto-mas-maafw-interface==
 
 插件通过 `auto-mas-core` 和 `auto-mas-maafw-interface` 提供的接口访问宿主和解析库。
 
-## 许可
+</details>
 
-AGPL-3.0-or-later。
+## 关于
+
+### 特别鸣谢
+
+- 感谢 [MaaEnd](https://github.com/MaaEnd/MaaEnd) 开发者维护《明日方舟：终末地》自动化项目。
+- 感谢 [AUTO-MAS-MaaFW](https://github.com/AUTO-MAS-Project/AUTO-MAS-MaaFW) 开发者维护项目解析库。
+
+### 贡献者
+
+感谢以下贡献者对本项目做出的贡献
+
+<a href="https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-maaend/graphs/contributors">
+
+  <img src="https://contrib.rocks/image?repo=AUTO-MAS-Project/auto-mas-plugin-script-maaend" />
+
+</a>
+
+### Star History
+
+[![仓库 Star 趋势](https://api.star-history.com/chart?repos=AUTO-MAS-Project/auto-mas-plugin-script-maaend&type=date)](https://www.star-history.com/?repos=AUTO-MAS-Project/auto-mas-plugin-script-maaend&type=date)
+
+### 官方社区
+
+欢迎加入 AUTO-MAS 项目组官方社群！
+
+- QQ 交流群：[957750551](https://qm.qq.com/q/bd9fISNoME)
+- QQ 开发者交流群：[1094208135](https://qm.qq.com/q/MJYbfjwScM)
+- Telegram：[@AUTO_MAS_top](https://t.me/AUTO_MAS_top)
