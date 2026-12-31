@@ -131,8 +131,7 @@ CI、演练和发布按插件声明的 `auto-mas-core` 依赖匹配主仓 SDK �
 | Workflow name | `publish.yml` |
 | Environment name | `pypi` |
 
-发版时将本版说明从 `未发布` 移到 [CHANGELOG.md](CHANGELOG.md) 的 `## [版本] - YYYY-MM-DD`
-小节。插件市场按 PyPI 发行版本收录更新日志。
+用户可见的改动请在 [changelog.d](changelog.d/README.md) 新增一条碎片，不直接改根更新日志。发版 PR 提升版本后运行 `python scripts/changelog.py collect`；合并后仍由维护者按原办法推送版本标签发布。
 
 ### 开发与测试
 
