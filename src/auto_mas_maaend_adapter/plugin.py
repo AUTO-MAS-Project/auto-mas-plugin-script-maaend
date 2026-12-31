@@ -115,6 +115,8 @@ class Plugin(ScriptAdapterPlugin):
         execution_session_check=execution_session_check,
         execution_session_prepare=MaaEndExpander.prepare_execution_session,
         activity_game="endfield",
+        # ModAVD 模拟器同样通过 ADB 接入，允许绑定。
+        supports_mod_avd=True,
     )
 
     async def pre_enable(self) -> None:

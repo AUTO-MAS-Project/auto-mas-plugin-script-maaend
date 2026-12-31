@@ -49,11 +49,7 @@ def compatible(controller, game, device_id=None):
             and endfield is not None
             and (device_id is None or str(endfield.uid) == str(device_id))
         )
-    return (
-        controller in ANDROID
-        and game.info.type == "emulator"
-        and GameManager.game_type_key(game) != "avd"
-    )
+    return controller in ANDROID and game.info.type == "emulator"
 
 
 def validate_device(script, account, device):

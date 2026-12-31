@@ -732,6 +732,11 @@ class AutoProxyTask(AutoProxyWorker):
             - _CLOUD_WEB_UNMANAGED_TASKS
         )
 
+    async def _device_process_env(self) -> dict[str, str] | None:
+        """模拟器使用独立 ADB 端口时返回脚本进程环境，其余返回 None 沿用宿主环境。"""
+        method = getattr(self.device.control, "process_env", None)
+        return await method(self.device.device_uid) if method is not None else None
+
     async def _start_game(self):
         from .config.binding import compatible
 
@@ -1699,6 +1704,15 @@ class AutoProxyTask(AutoProxyWorker):
                         "游戏窗口核验失败", error, kill_game=True
                     )
                     continue
+            script_env = None
+            if android:
+                try:
+                    script_env = await self._device_process_env()
+                except Exception as error:
+                    await self.handle_pre_maaend_error(
+                        "运行准备失败", error, kill_game=True
+                    )
+                    continue
             point(self, "start_script")
             await self.maaend_process_manager.open_process(
                 self.maaend_exe_path,
@@ -1708,6 +1722,7 @@ class AutoProxyTask(AutoProxyWorker):
                 "--quit-after-run",
                 stdout=asyncio.subprocess.PIPE,
                 owned=not self._cloud_web,
+                env=script_env,
             )
             self._replay.started = True
             # 只有进程真的起来了才算一次 MXU 启动；否则 debug/ 里还是上一轮的残留。
@@ -2241,11 +2256,22 @@ class AutoProxyTask(AutoProxyWorker):
         if controller_type in ("ADB", "CloudADB") and self.device is None:
             raise ValueError("请先绑定模拟器设备")
         if device_info is not None:
-            from auto_mas_core.host import core
+            device_ref = self.device.control.resolve_device(self.device.device_uid)
+            if device_ref.emulator_type == "avd":
+                # 宿主自带的 MaaFW 5.x 不识别 ModAVD，按 MaaEnd 所带 MaaFW 的命名直接写入；
+                # MXU 优先按地址匹配，不支持地址的旧版按名称匹配。
+                maaend_instance["savedDevice"] = {
+                    "adbDeviceName": f"emu-{device_ref.native_index}-ModAVD",
+                    "adbDeviceAddress": device_info.adb_address,
+                }
+            else:
+                from auto_mas_core.host import core
 
-            maaend_instance["savedDevice"] = {
-                "adbDeviceName": (await core.MaaFWManager.convert_adb(device_info)).name
-            }
+                maaend_instance["savedDevice"] = {
+                    "adbDeviceName": (
+                        await core.MaaFWManager.convert_adb(device_info)
+                    ).name
+                }
         maaend_tasks = maaend_instance.get("tasks")
         if not isinstance(maaend_tasks, list):
             raise ValueError("MaaEnd 配置实例中未找到任务列表")
