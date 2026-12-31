@@ -108,9 +108,8 @@ class MaaEndSessionMixin:
 
     会话包络（下发源 + 回写目标）与运行下发同一套 owner 规则
     （:func:`maaend_mas_config_dir`：shared 来源=Default 共享、independent 来源=独立目录）。
-    ``view_only`` 为查看会话：只读预览（如「查看历史备份」）——账号级会话下发的
-    owner 目录即刚恢复的备份（所见即备份），托管级会话跳过下发（原生目录即备份）；
-    结束不回写 MAS 配置，安装 config/ 由展开器的任务前快照还原（临时注入，看完还原）。
+    查看会话使用与编辑相同的配置来源，结束时由展开器还原安装 config/，
+    且不初始化或回写 MAS 配置。
     """
 
     def __init__(self, expander, user, config, *, device=None):
@@ -186,35 +185,23 @@ class MaaEndSessionMixin:
         await process.kill_process(self.maaend_exe_path)
 
         maaend_set_path = self.maaend_set_path / "mxu-MaaEnd.json"
-
-        # 查看会话的托管级入口：原生目录即所选备份，跳过下发与注入
-        if self.view_only and self.cur_user_uid == "Default":
-            if maaend_set_path.exists():
-                maaend_set = _utils_io.read_file(maaend_set_path)
-                if not isinstance(maaend_set, dict):
-                    raise ValueError("MaaEnd 配置文件不是有效对象")
-                settings = maaend_set.get("settings")
-                if not isinstance(settings, dict):
-                    settings = {}
-                    maaend_set["settings"] = settings
-                settings["autoRunOnLaunch"] = False
-                _utils_io.write_file(maaend_set_path, maaend_set)
-            logger.info("MaaEnd 查看会话跳过配置下发: 原生目录即所选备份")
-            return
+        snapshot_path = self.expander.temp_path
+        assert snapshot_path is not None
 
         if (
             self.use_mas_config
             and self.config_file_path
             and (self.config_file_path / "mxu-MaaEnd.json").exists()
         ):
-            _utils_io.replace_dir(self.config_file_path, self.maaend_set_path)
+            _utils_io.swap_in_dir(self.config_file_path, self.maaend_set_path)
             _utils_io.mark_native_config_injected(
-                Path.cwd() / f"data/{self.script_info.info.script_id}/Temp",
+                snapshot_path,
                 self.maaend_set_path,
                 script_id=self.script_info.info.script_id,
             )
         elif (
-            self.use_mas_config
+            not self.view_only
+            and self.use_mas_config
             and self.config_file_path
             and self.maaend_set_path.exists()
         ):
@@ -227,7 +214,7 @@ class MaaEndSessionMixin:
         # 下发前归档 MAS 配置到账号池（下发源，会话保存会覆盖它；带快速
         # 配置覆盖层字段侧车，指纹去重，失败不阻断会话）。native 池由
         # 展开器在任务级一次性归档
-        if self.use_mas_config and self.config_file_path:
+        if not self.view_only and self.use_mas_config and self.config_file_path:
             overlay = (
                 read_overlay_values(self.cur_user_config)
                 if self.cur_user_uid != "Default" and self.cur_user_config is not None
@@ -260,6 +247,13 @@ class MaaEndSessionMixin:
             maaend_set["settings"] = settings
         settings["autoRunOnLaunch"] = False
         _utils_io.write_file(maaend_set_path, maaend_set)
+        if self.view_only:
+            # 登记最终写入的预览配置，以便进程启动后异常中断时识别现场。
+            _utils_io.mark_native_config_injected(
+                snapshot_path,
+                self.maaend_set_path,
+                script_id=self.script_info.info.script_id,
+            )
         logger.success(
             f"MaaEnd 运行参数配置完成: "
             f"{_utils_constants.BASE_SOURCE_LABELS.get(self.config_base, self.config_base)}配置"
@@ -326,4 +320,4 @@ class ScriptConfigTask(MaaEndSessionMixin, ScriptConfigWorker):
 
 
 class ScriptViewTask(MaaEndSessionMixin, ScriptViewWorker):
-    """查看备份：只读打开原生 GUI，结束时丢弃改动。"""
+    """只读打开原生 GUI，结束时丢弃改动。"""
