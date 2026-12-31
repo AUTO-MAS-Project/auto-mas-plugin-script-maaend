@@ -395,6 +395,7 @@ def runtime(monkeypatch, installation):
     launch_controllers = []
     launch_configs = []
     launch_pretasks = []
+    launch_envs = []
     process_managers = []
     start_game = AsyncMock()
     monkeypatch.setattr(auto_proxy, "_confirm_pc_window", lambda root, target: None)
@@ -430,6 +431,7 @@ def runtime(monkeypatch, installation):
         launches.append([task for task in instance["tasks"] if task["enabled"]])
         attached_devices.append(instance.get("savedDevice"))
         launch_controllers.append(instance.get("controllerName"))
+        launch_envs.append(kwargs.get("env"))
 
     def make_process_manager():
         manager = SimpleNamespace(kill=AsyncMock(), launched_process=None)
@@ -469,6 +471,7 @@ def runtime(monkeypatch, installation):
         launch_controllers=launch_controllers,
         launch_configs=launch_configs,
         launch_pretasks=launch_pretasks,
+        launch_envs=launch_envs,
         process_managers=process_managers,
         start_game=start_game,
     )
@@ -897,11 +900,54 @@ async def test_emulator_closes_instance_on_completion(
         runner.device.device_uid, ticket=runner.device.ticket
     )
     assert runtime.attached_devices == [{"adbDeviceName": "测试设备"}]
+    assert runtime.launch_envs == [None]
     assert [[task["taskName"] for task in queue] for queue in runtime.launches] == [
         tasks
     ]
     assert runner.script_info.user_list[0].status == "完成"
     emulator.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("env_ready", [True, False])
+async def test_mod_avd_uses_own_address_and_adb_port(
+    installation, runtime, monkeypatch, env_ready
+):
+    """宿主 MaaFW 找不到 ModAVD；MaaEnd 按地址连接，并使用 ModAVD 的 ADB 端口。"""
+    from auto_mas_core.host import core
+
+    runner = await _build_task(
+        installation, [{"Info": {"IfQuickConfig": False}}], controller="ADB"
+    )
+    _write_queue(installation, runner, ("ProtocolSpace",))
+    _bound_emulator(runner, monkeypatch)
+    core.MaaFWManager.convert_adb.side_effect = RuntimeError("无法找到指定设备")
+    control = runner.device.control
+    control.device_info.return_value = DeviceInfo(
+        "游戏", DeviceStatus.ONLINE, "127.0.0.1:20011"
+    )
+    control.resolve_device.return_value = SimpleNamespace(
+        emulator_type="avd", native_index="1"
+    )
+    env = {"ANDROID_ADB_SERVER_PORT": "20049"}
+    control.process_env = AsyncMock(
+        return_value=env, side_effect=None if env_ready else RuntimeError("端口被占用")
+    )
+
+    await asyncio.wait_for(runner.run(), timeout=5)
+
+    user = runner.script_info.user_list[0]
+    if env_ready:
+        assert runtime.attached_devices == [
+            {
+                "adbDeviceName": "emu-1-ModAVD",
+                "adbDeviceAddress": "127.0.0.1:20011",
+            }
+        ]
+        assert runtime.launch_envs == [env]
+        assert user.status == "完成"
+    else:
+        assert runtime.launches == []
+        assert "运行准备失败" in user.result
 
 
 @pytest.mark.parametrize("mismatch", ["game", "device"])
