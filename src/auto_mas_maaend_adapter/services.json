@@ -1,0 +1,12 @@
+{
+  "schema": "auto-mas.plugin-services/v1",
+  "provider": {
+    "id": "maaend_adapter",
+    "package": "auto_mas_maaend_adapter",
+    "import": "auto_mas_maaend_adapter",
+    "class": "Plugin",
+    "module": "auto_mas_maaend_adapter.plugin"
+  },
+  "services": [],
+  "warnings": []
+}

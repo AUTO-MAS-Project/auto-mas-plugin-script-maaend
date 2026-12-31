@@ -1,4 +1,4 @@
-"""原生启动交给安装的 PI，绑定时只应有一个启动方。"""
+"""托管只从绑定设备启动，游戏内操作仍走已安装的 PI。"""
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -41,6 +41,130 @@ def test_no_guessing(controller, value, installed_pi):
     assert not switch_options("", controller, Path())
 
 
+CHANNELS = ("CN", "Bilibili", "Global", "TapTap", "Steam", "Epic")
+
+
+@pytest.fixture
+def pc_worker(tmp_path, monkeypatch):
+    """无需脚本启动预任务，保留真实渠道与游戏类型检查。"""
+    from auto_mas_maaend_adapter.config.binding import GameManager
+
+    monkeypatch.setattr(
+        GameManager, "game_type_key", lambda game: "hypergryph_launcher"
+    )
+    monkeypatch.setattr(auto_proxy, "_pc_client", lambda path: "target")
+    monkeypatch.setattr(auto_proxy, "wait_process_window_ready", AsyncMock())
+    game = SimpleNamespace(
+        uid="game",
+        info=SimpleNamespace(
+            type="client",
+            channel="Bilibili",
+            path=tmp_path / "Endfield.exe",
+            launcher_path=tmp_path / "终末地 Launcher" / "Launcher.exe",
+        ),
+    )
+
+    game.info.arknights_path = None
+    game.info.name = "测试终末地"
+    game.devices = {"client": SimpleNamespace(uid="client")}
+
+    device = SimpleNamespace(
+        device_uid="client",
+        ticket=object(),
+        open=AsyncMock(),
+        control=SimpleNamespace(config=game),
+    )
+    worker = SimpleNamespace(
+        device=device,
+        maaend_root_path=tmp_path,
+        script_config=SimpleNamespace(
+            game_settings=SimpleNamespace(controller_type="Win32-Front", wait_time=60),
+            game=SimpleNamespace(
+                game_id="game", device_id="client", unavailable_reason=""
+            ),
+            run=SimpleNamespace(hard_time_limit=30),
+        ),
+    )
+    return worker
+
+
+async def test_pc_game_filter_and_launch_follow_the_resolved_client(
+    pc_worker, monkeypatch
+):
+    from auto_mas_maaend_adapter.config.binding import compatible
+
+    worker = pc_worker
+    ctrl = worker.device.control
+    info = ctrl.config.info
+    info.path = info.path.with_name("Arknights.exe")
+    assert not compatible("Win32-Front", ctrl.config)
+    with pytest.raises(ValueError, match="控制器不匹配"):
+        await auto_proxy.AutoProxyTask._start_game(worker)
+    worker.device.open.assert_not_awaited()
+    info.path = info.path.with_name("Endfield.exe")
+    info.path = info.path.parent / "移动后" / info.path.name
+    monkeypatch.setattr(auto_proxy, "_pc_client", lambda path: path)
+    assert await auto_proxy.AutoProxyTask._start_game(worker) == info.path
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+async def test_pc_launch_uses_bound_game_channel(pc_worker, channel):
+    pc_worker.device.control.config.info.channel = channel
+    assert await auto_proxy.AutoProxyTask._start_game(pc_worker) == "target"
+    pc_worker.device.open.assert_awaited_once_with()
+
+
+async def test_update_result_is_scoped_to_bound_device(pc_worker):
+    from copy import copy
+
+    from auto_mas_maaend_adapter.device_update import DeviceUpdates
+
+    worker = pc_worker
+    script = SimpleNamespace(append_log=AsyncMock())
+    device = worker.device
+    update = AsyncMock(side_effect=TimeoutError("补丁校验超时"))
+    device.control.can_update_game = lambda uid: True
+    device.control.update_game = update
+    prepared = DeviceUpdates()
+    await prepared.ensure(script, device)
+    # L2 重新订阅后使用新票据，同一设备复用已失败的结论。
+    original = device.ticket
+    device.ticket = object()
+    assert "补丁校验超时" in await prepared.ensure(script, device)
+    update.assert_awaited_once_with(device.device_uid, ticket=original)
+    other = copy(device.control.config)
+    other.uid = "second"
+    other.info = copy(other.info)
+    other.info.channel = "Steam"
+    other_control = SimpleNamespace(
+        config=other,
+        can_update_game=lambda uid: False,
+        update_game=AsyncMock(return_value="unsupported"),
+    )
+    independent = SimpleNamespace(
+        control=other_control, ticket=object(), device_uid="client"
+    )
+    assert await prepared.ensure(script, independent) is None
+    assert "不支持独立预更新" in script.append_log.await_args.args[0]
+    assert "补丁校验超时" in await prepared.ensure(script, device)
+    other.info.channel = "CN"
+    other_control.update_game.return_value = "ready"
+    assert await prepared.ensure(script, independent) is None
+    assert "游戏已就绪" in script.append_log.await_args.args[0]
+
+
+async def test_legacy_manual_update_is_not_a_subscription_service(pc_worker):
+    from auto_mas_maaend_adapter.device_update import DeviceUpdates
+
+    script = SimpleNamespace(append_log=AsyncMock())
+    pc_worker.device.control.update_game = AsyncMock(
+        side_effect=RuntimeError("托管正在使用")
+    )
+    assert await DeviceUpdates().ensure(script, pc_worker.device) is None
+    pc_worker.device.control.update_game.assert_not_awaited()
+    assert await auto_proxy.AutoProxyTask._start_game(pc_worker) == "target"
+
+
 async def test_bound_client_uses_only_device(tmp_path, monkeypatch):
     from auto_mas_maaend_adapter.config.binding import GameManager
 
@@ -48,11 +172,14 @@ async def test_bound_client_uses_only_device(tmp_path, monkeypatch):
         GameManager, "game_type_key", lambda game: "hypergryph_launcher"
     )
     game = SimpleNamespace(
+        devices={"client": SimpleNamespace(uid="client")},
         info=SimpleNamespace(
             type="client", channel="CN", path=tmp_path / "Endfield.exe"
-        )
+        ),
     )
-    device = SimpleNamespace(open=AsyncMock(), control=SimpleNamespace(config=game))
+    device = SimpleNamespace(
+        open=AsyncMock(), control=SimpleNamespace(config=game), device_uid="client"
+    )
     worker = SimpleNamespace(
         device=device,
         _native_launch=AsyncMock(),
@@ -65,6 +192,10 @@ async def test_bound_client_uses_only_device(tmp_path, monkeypatch):
     await auto_proxy.AutoProxyTask._start_game(worker)
     device.open.assert_awaited_once_with()
     worker._native_launch.assert_not_awaited()
+    game.info.channel = "Bilibili"
+    with pytest.raises(ValueError, match="升级鹰角插件"):
+        await auto_proxy.AutoProxyTask._start_game(worker)
+    game.info.channel = "CN"
     monkeypatch.setattr(GameManager, "game_type_key", lambda game: "win_process")
     with pytest.raises(ValueError):
         await auto_proxy.AutoProxyTask._start_game(worker)

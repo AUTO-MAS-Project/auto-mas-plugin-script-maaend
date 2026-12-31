@@ -19,6 +19,7 @@
 
 import asyncio
 from contextlib import ExitStack, suppress
+from contextvars import ContextVar
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -30,7 +31,13 @@ from auto_mas_core.adapters.script import point
 from auto_mas_core.execution_session import is_worker
 from auto_mas_core.host import core_notify_report as _node_report
 from auto_mas_core.host.config import ConfigCollection, config_manager
-from auto_mas_core.host.core import Config, GameMaintenance, Notify, Publisher
+from auto_mas_core.host.core import (
+    Config,
+    GameMaintenance,
+    GameManager,
+    Notify,
+    Publisher,
+)
 from auto_mas_core.host.core_notify_task_content import (
     push_maintenance_notice,
     screenshot_entries,
@@ -45,6 +52,7 @@ from auto_mas_core.host.models_notification_report import (
     UserReportText,
 )
 from auto_mas_core.host.models_schema import DownloadRequest, WSTaskNoticeData
+from auto_mas_core.host.models_task import current_task_info
 from auto_mas_core.host.services import script_install
 from auto_mas_core.host.task_maintenance import get_user_maintenance
 from auto_mas_core.host.task_proxy_helpers import push_dispatch_log
@@ -53,15 +61,18 @@ from auto_mas_core.host.utils import (
     BASE_SOURCE_LABELS,
     LOG_TYPE_ERROR,
     TASK_MODE_ZH,
+    UTC4,
     get_logger,
     log_box,
 )
 from auto_mas_core.host.utils import io as _utils_io
 from auto_mas_core.host.utils_common_fluxdown_cli import FluxdownCancelUnconfirmed
+from auto_mas_core.services import wait_until_settled
 
 from . import notifications as _format_maaend
 from .config import MaaEndConfig, MaaEndUserConfig
 from .config_session import ScriptConfigTask, ScriptViewTask, maaend_config_base
+from .device_update import DeviceUpdates
 from .resource_loader import (
     CLOUD_WEB_CONTROLLER,
     MaaEndResourceLoader,
@@ -72,6 +83,10 @@ from .tools.backup_archive import archive_native_backup
 from .tools.managed_recovery import MaaEndInstallAdapter, discard_uncommitted_staging
 
 logger = get_logger("MaaEnd 调度器")
+# L2 的持锁复查与本地 L3 在同一任务上下文内执行。只交接本次运行的结果，不传票据。
+_prepared: ContextVar[tuple[UUID, DeviceUpdates] | None] = ContextVar(
+    "maaend_prepared_devices", default=None
+)
 _SUPPORTED_MODES = (
     TaskMode.AUTO_PROXY,
     TaskMode.SCRIPT_CONFIG,
@@ -93,14 +108,40 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
 
     maintenance_message = "终末地正在维护"
 
+    def _awaiting_account_game(self, user_config: MaaEndUserConfig) -> bool:
+        """分身只能在取得游戏授权后查验控制器和渠道。"""
+        from .config.binding import PC, compatible
+
+        uid = user_config.game.game_id
+        if (
+            self.account_game_scope is None
+            or self.script_config.game_settings.controller_type != PC
+            or uid == "@parent"
+        ):
+            return False
+        return uid == "-" or not compatible(
+            PC, config_manager.get_collection("games").get(uid)
+        )
+
     def maintenance_game(self, user_config: MaaEndUserConfig) -> str | None:
-        """按账号服务器声明宿主维护公告对应的游戏键，不支持的服务器不参与维护判断。"""
-        if isinstance(user_config, MaaEndUserConfig) and user_config.info.server in {
-            "官服",
-            "CN",
-        }:
-            return "endfield"
-        return None
+        """PC 按所选游戏实例判断官服维护，其他控制器仍按账号服务器判断。"""
+        from .config.binding import PC, compatible
+
+        if not isinstance(user_config, MaaEndUserConfig) or self._awaiting_account_game(
+            user_config
+        ):
+            return None
+        if self.script_config.game_settings.controller_type == PC:
+            uid = user_config.game.game_id
+            if uid == "@parent":
+                uid = self.script_config.game.game_id
+            if uid != "-":
+                game = config_manager.get_collection("games").get(uid)
+                if not compatible(PC, game):
+                    return None
+                return "endfield" if game.info.channel == "CN" else None
+        # 宿主可在尚未绑定设备时提前检查维护公告。旧账号仅在这里沿用服务器信息。
+        return "endfield" if user_config.info.server in {"官服", "CN"} else None
 
     def __init__(self, script, config, *, device=None):
         """绑定 L3 上下文并初始化安装访问、原生配置快照、更新准备与报告汇总状态。"""
@@ -114,6 +155,7 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         self.prepared = False
         # 只跨账号保留本轮设备和关闭应用所需的公开客户端选项。
         self.pending_device = None
+        self.device_updates = DeviceUpdates()
         self.pending_client = {}
         self._stop_requested = False
         self.error_image_start_ns: int | None = None
@@ -131,9 +173,24 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         # 仅供本轮报告计数：因安装失败未执行的账号与普通禁用/维护跳过不同。
         self._update_blocked_users: set[UUID] = set()
 
-    @staticmethod
-    async def check_prefetch(config) -> list:
-        """在允许接管更新且已配置安装目录时检查更新候选，返回文件身份和适用渠道的下载请求。"""
+    @classmethod
+    async def check_prefetch(cls, config) -> list:
+        """首次只报程序下载需求。L2 已选定本轮托管并持锁复查时，先准备游戏。"""
+        task = current_task_info.get()
+        if (
+            task is not None
+            and task.mode == TaskMode.AUTO_PROXY
+            and task.current.index is not None
+        ):
+            script = task.scripts[task.current.index]
+            if (
+                script.info.execution_session.kind == "main"
+                and script.info.script_id == str(config.uid)
+                and config.is_locked
+            ):
+                await cls(script, config)._prepare_default_device()
+
+        # 游戏更新与 MaaEnd 脚本程序的更新开关相互独立。
         if (
             not config.program_update.takeover_enabled
             or config.info.path is None
@@ -153,6 +210,90 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
                 content_hash=candidate.digest or None,
             )
         ]
+
+    def _uses_default_device(self, account: MaaEndUserConfig) -> bool:
+        binding = account.game
+        default = self.script_config.selection
+        return not binding.unavailable_reason and (
+            binding.game_id == "@parent"
+            or (
+                str(binding.game_id) == str(default.game_id)
+                and str(binding.device_id) == str(default.device_id)
+            )
+        )
+
+    async def _prepare_default_device(self) -> None:
+        """只为本轮可运行账号使用的默认设备借用一次临时订阅。"""
+        from .auto_proxy import daily_limit_reached, daily_task_records
+        from .config.binding import PC, compatible
+
+        config, script = self.script_config, self.script_info
+        default = config.selection
+        if (
+            config.game_settings.controller_type != PC
+            or config.info.path is None
+            or default.unavailable_reason
+            or default.game_id == "-"
+            or default.device_id == "-"
+            or not compatible(
+                PC,
+                config_manager.get_collection("games").get(default.game_id),
+                default.device_id,
+            )
+        ):
+            return
+
+        def eligible(user, account):
+            now = datetime.now(tz=UTC4)
+            return (
+                isinstance(account, MaaEndUserConfig)
+                and self.resolve_user(user) is account
+                and self.can_run_user(account)
+                and self._uses_default_device(account)
+                and not daily_limit_reached(self.task_info, config, account, now)
+                # 已有当天的每日任务记录时，交给账号结合实际计划判断还有没有任务。
+                and not (
+                    account.info.if_quick_config
+                    and now.date().isoformat() in daily_task_records(account).values()
+                )
+            )
+
+        for user in script.users.values():
+            account = self.resolve_user(user)
+            if eligible(user, account):
+                break
+        else:
+            return
+
+        # 同一默认设备只有一个渠道。这里只读准入，不提前结算账号或发送维护通知。
+        if await self._maintenance_window(account) is not None or not eligible(
+            user, account
+        ):
+            return
+
+        ticket = None
+        try:
+            try:
+                # 忙时留到账号申请正式订阅后再做。临时订阅不调整游戏显示设置。
+                async with asyncio.timeout(5):
+                    control, ticket = await GameManager.subscribe(
+                        default.game_id, subscriber_id=self.task_info.uid, kind="client"
+                    )
+                    device = await control.subscribe_device(
+                        ticket, default.device_id, f"{script.info.name} 预更新"
+                    )
+            except (TimeoutError, ValueError, OSError, RuntimeError) as exc:
+                await script.append_log(f"预更新暂未取得设备，派发时重新准备：{exc}\n")
+                return
+            # 等待订阅期间账号仍可被禁用、删除或改绑。
+            if eligible(user, account):
+                await self.device_updates.ensure(script, device)
+                _prepared.set((script.uid, self.device_updates))
+        finally:
+            if ticket is not None:
+                await wait_until_settled(
+                    asyncio.create_task(GameManager.unsubscribe(ticket))
+                )
 
     @classmethod
     async def prepare_execution_session(cls, script, config) -> None:
@@ -273,26 +414,20 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         # 账号通过维护、每日限制和配置检查后再换设备，不能让跳过项打断交接。
         await self._run_locked_user(user, None)
 
-    async def _prepare_dispatch_device(self, user: TaskUserItem) -> bool:
-        # 账号显式选中了托管正持有的实例时直接复用，重复订阅会与自己冲突。
-        if self._user_config is not None and self.device is not None:
-            binding = self._user_config.game
-            selected = (str(binding.game_id), str(binding.device_id))
-            held = (str(self.script_config.game.game_id), str(self.device.device_uid))
-            if selected == held:
-                if self._user_device is not self.device:
-                    await self._finish_dispatch_device()
-                    self._user_device = self.device
-                return True
-        return await super()._prepare_dispatch_device(user)
-
-    async def bind_worker_device(self, worker) -> bool:
+    async def bind_worker_device(self, worker) -> str | None:
+        """完成派发前最后的设备申请和维护检查，返回已经登记的跳过原因。"""
         if worker.user_config is not self._user_config:
             raise RuntimeError("账号未持有当前配置锁")
+        deferred = self._awaiting_account_game(worker.user_config)
         if not await self._prepare_dispatch_device(worker.user_info):
-            return False
+            return "设备申请失败"
         worker.device = self._user_device
-        return True
+        if deferred and self._user_device is not None:
+            window = await self._maintenance_window(worker.user_config)
+            if window is not None:
+                await self._skip_maintenance(worker.user_info, window)
+                return window.reason
+        return None
 
     async def dispatch_users(self, users: tuple[TaskUserItem, ...]) -> None:
         try:
@@ -373,18 +508,25 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
 
     def _check_game_binding(self) -> str | None:
         script_config = self.script_config
-        from .config.binding import compatible
+        from .config.binding import compatible, default_binding
 
-        binding = script_config.game
+        # 默认设备缺失时仍有账号可以独立订阅，交给各账号在派发后校验。
+        if self.device is None:
+            return None
+        binding = default_binding(script_config)
         if binding.unavailable_reason:
             return f"{binding.unavailable_reason}，请重新选择托管游戏设备"
-        if self.device is None or binding.game_id == "-" or binding.device_id == "-":
+        if binding.game_id == "-" or binding.device_id == "-":
             return "请先在托管设置中选择游戏和设备"
         game = self.device.control.config
         if (
             str(binding.game_id) != str(game.uid)
             or str(binding.device_id) != str(self.device.device_uid)
-            or not compatible(script_config.game_settings.controller_type, game)
+            or not compatible(
+                script_config.game_settings.controller_type,
+                game,
+                self.device.device_uid,
+            )
         ):
             return "托管游戏设备与当前控制器不匹配，请重新选择"
         return None
@@ -472,7 +614,11 @@ class MaaEndExpander(UserExpander[MaaEndConfig]):
         return None
 
     async def prepare(self) -> None:
-        """快照归档原生配置，再接管终末地客户端更新。"""
+        """接收本轮预更新结果，缺少的设备由准入后的账号按实际绑定补做。"""
+        prepared = _prepared.get()
+        if prepared is not None and prepared[0] == self.script_info.uid:
+            self.device_updates = prepared[1]
+            _prepared.set(None)
 
         # 与旧实现一致：开始时间在检查通过、进入准备阶段时取，不把等锁与检查算进去。
         self.begin_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

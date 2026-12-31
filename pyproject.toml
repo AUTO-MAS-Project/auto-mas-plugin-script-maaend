@@ -13,7 +13,8 @@ license-files = ["LICENSE"]
 authors = [{ name = "AUTO-MAS Team" }]
 keywords = ["auto-mas-plugin", "auto-mas-id:maaend_adapter"]
 dependencies = [
-  "auto-mas-core>=5.10.0b4,<5.11",
+  # b5 起 L3 可复用显式同设备。
+  "auto-mas-core>=5.10.0b5,<5.11",
   "auto-mas-maafw-interface==0.5.4",
 ]
 
@@ -28,7 +29,7 @@ Repository = "https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-maaend"
 where = ["src"]
 
 [tool.setuptools.package-data]
-auto_mas_maaend_adapter = ["ui/*", "ui/**/*", "i18n/*.json", "auto_mas_icon.png", "issue-report.json"]
+auto_mas_maaend_adapter = ["ui/*", "ui/**/*", "i18n/*.json", "auto_mas_icon.png", "issue-report.json", "api.pyi", "services.json", "py.typed"]
 
 [tool.pytest.ini_options]
 addopts = ["--import-mode=importlib"]
@@ -45,3 +46,10 @@ ignore = ["F403", "F405"]
 [tool.ruff.lint.isort]
 known-first-party = ["auto_mas_maaend_adapter"]
 known-third-party = ["app", "auto_mas_core"]
+
+# 宿主 plugin_contracts.py check 按生成原文核对服务声明和导入。
+[tool.ruff.lint.per-file-ignores]
+"src/auto_mas_maaend_adapter/api.pyi" = ["F401", "I001"]
+
+[tool.ruff.format]
+exclude = ["src/auto_mas_maaend_adapter/api.pyi"]

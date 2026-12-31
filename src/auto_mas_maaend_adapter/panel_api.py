@@ -10,9 +10,9 @@ from auto_mas_core.host.models_schema import ComboBoxOut
 from auto_mas_core.host.utils import MAAEND_INVENTORY_TARGET_DEFAULTS, UTC4
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from .api import MaaEndOptionsOut
 from .config import MaaEndConfig, MaaEndPlanConfig, MaaEndUserConfig
 from .resource_loader import MaaEndResourceLoader, get_loaded_maaend_options
+from .script_api import MaaEndOptionsOut
 
 PLUGIN_ID = "maaend_adapter"
 router = APIRouter()
@@ -69,7 +69,7 @@ async def device_options(
     request: Request, script_id: UUID, game_id: UUID, user_id: UUID | None = None
 ) -> ComboBoxOut:
     """只提供本托管或账号可选目标的实例，保留宿主绑定的原始 UUID。"""
-    from .config.binding import allowed
+    from .config.binding import allowed, compatible
 
     script = _script(script_id)
     if user_id is None:
@@ -84,6 +84,7 @@ async def device_options(
             "data": [
                 {"label": entry.info.name, "value": str(uid)}
                 for uid, entry in game.devices.items()
+                if compatible(script.game_settings.controller_type, game, uid)
             ]
         }
     )

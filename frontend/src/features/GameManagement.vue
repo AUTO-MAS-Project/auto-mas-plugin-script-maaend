@@ -7,12 +7,13 @@ import { translate } from '../shared/fields'
 const { panel } = defineProps<{ panel: PluginPanelContext }>()
 type Option = { label: string; value: string }
 const bindingFields = new Set(['game_id', 'device_id'])
-const binding = computed(() => panel.values.value.game ?? {})
+const bindingGroup = computed(() => panel.groups.value.some(item => item.name === 'selection') ? 'selection' : 'game')
+const binding = computed(() => panel.values.value[bindingGroup.value] ?? {})
 const settings = computed(() => panel.values.value.game_settings ?? {})
 const inherited = computed(() => binding.value.game_id === '@parent')
 const group = (name: string) => panel.groups.value.find(item => item.name === name)?.hints ?? []
-const targets = computed(() => group('game').find(item => item.field === 'game_id')?.options ?? [])
-const hasTarget = computed(() => group('game').some(item => item.field === 'game_id'))
+const targets = computed(() => group(bindingGroup.value).find(item => item.field === 'game_id')?.options ?? [])
+const hasTarget = computed(() => group(bindingGroup.value).some(item => item.field === 'game_id'))
 const selected = computed(() => targets.value.find(item => item.value === binding.value.game_id))
 const retry = ref(0)
 
@@ -48,12 +49,21 @@ const controllers = useChoices(() =>
     : undefined
 )
 const devices = useChoices(() => {
-  if (inherited.value || !selected.value) return
+  if (inherited.value || !selected.value || selected.value.value === '-') return
   const { scriptId, userId } = panel.target
   return '/editor/devices/' + scriptId + '/' + selected.value.value + (userId ? '?user_id=' + userId : '')
 })
 
-// 仅合并显示。游戏与设备仍交给宿主成对校验，专项设置按声明写入独立分组。
+const bindingMissing = computed(() => {
+  if (!hasTarget.value || inherited.value) return false
+  if (binding.value.unavailable_reason) return true
+  if (binding.value.game_id === '-') return false
+  if (!selected.value) return true
+  return !devices.loading.value && binding.value.device_id !== '-'
+    && !devices.options.value.some(item => item.value === binding.value.device_id)
+})
+
+// 复用现有游戏区块文案，成对写入当前控制器对应的选择字段。
 const view: PluginPanelContext = {
   ...panel,
   groups: computed(() => {
@@ -66,11 +76,11 @@ const view: PluginPanelContext = {
         editable: controller.editable && !controllers.loading.value && !!controllers.options.value.length,
       })
     }
-    for (const hint of group('game')) {
+    for (const hint of group(bindingGroup.value)) {
       if (hint.field === 'game_id') hints.push({ ...hint, span: 8, component: 'select' })
       if (hint.field === 'device_id' && !inherited.value && hasTarget.value) {
         hints.push({ ...hint, span: 8, component: 'select', options: devices.options.value,
-          editable: hint.editable && !!selected.value && !devices.loading.value })
+          editable: hint.editable && !!selected.value && selected.value.value !== '-' && !devices.loading.value })
       }
     }
     hints.push(...controls.filter(hint => hint.field !== 'controller_type'))
@@ -87,14 +97,14 @@ const view: PluginPanelContext = {
     },
   })),
   fieldErrors: computed(() => Object.fromEntries(Object.entries(panel.fieldErrors.value)
-    .map(([key, error]) => [key.replace(/^game_settings\./, 'game.'), error]))),
+    .map(([key, error]) => [key.replace(/^(game_settings|selection)\./, 'game.'), error]))),
   async saveConfig(changes, phase) {
     const updates = changes.map(change => ({
-      ...change, group: bindingFields.has(change.field) ? 'game' : 'game_settings',
+      ...change, group: bindingFields.has(change.field) ? bindingGroup.value : 'game_settings',
     }))
     const target = changes.find(item => item.field === 'game_id')
     if (target && target.value !== binding.value.game_id) {
-      updates.push({ group: 'game', field: 'device_id', value: '-' })
+      updates.push({ group: bindingGroup.value, field: 'device_id', value: '-' })
     }
     const result = await panel.saveConfig(updates, phase)
     if (!result.ok) panel.notify('error', result.message || translate(panel, 'deviceError'))
@@ -113,7 +123,9 @@ const view: PluginPanelContext = {
         <a-button size="small" @click="retry++">{{ translate(panel, 'retry') }}</a-button>
       </template>
     </a-alert>
-    <a-alert v-else-if="!selected && hasTarget"
+    <a-alert v-else-if="bindingMissing"
+      type="warning" show-icon :message="translate(panel, 'bindingMissing')" />
+    <a-alert v-else-if="selected?.value === '-' && hasTarget"
       type="info" show-icon :message="translate(panel, 'chooseGame')" />
   </div>
 </template>

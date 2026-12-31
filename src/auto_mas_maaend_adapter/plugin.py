@@ -16,7 +16,7 @@
 
 插件把宿主原来的三处注册收成一份声明：脚本/账号/计划表模型（decl）、L3 展开器
 （MaaEndExpander）与自带的能力服务（MaaEndConfigService，给托管编辑页读资源与
-游戏分辨率）。HTTP 端点仍写在 api.py，这里只按宿主脚本路由的前缀接入，路径保持
+游戏分辨率）。HTTP 端点写在 script_api.py，这里只按宿主脚本路由的前缀接入，路径保持
 /api/scripts/maaend/*。
 """
 
@@ -39,13 +39,13 @@ from auto_mas_core.adapters.script import (
 # 分辨率与显示模式读的是终末地 PC 客户端（Unity）写在注册表里的项。
 from fastapi import APIRouter
 
-from .api import router as maaend_router
 from .config import MaaEndConfig, MaaEndPlanConfig, MaaEndUserConfig
 from .config_service import MaaEndConfigService
 from .expander import MaaEndExpander
 from .panel_api import PLUGIN_ID
 from .panel_api import router as panel_router
 from .resource_loader import load_maaend_controller_protocol
+from .script_api import router as maaend_router
 from .tools.restore_service import RESTORE_POOLS
 
 # 所有专项端点归入插件命名空间，面板统一经插件网关调用。
@@ -95,6 +95,7 @@ class Plugin(ScriptAdapterPlugin):
     """MaaEnd 专项插件入口。"""
 
     wants = ("obs.save_replay",)
+
     script_type_key = "MaaEnd"
     api_router = router
     decl = ScriptTypeDecl(
@@ -107,7 +108,7 @@ class Plugin(ScriptAdapterPlugin):
             TaskMode.SCRIPT_CONFIG,
             TaskMode.SCRIPT_VIEW,
         ),
-        # 程序更新预取留在展开器：只有它知道安装目录与更新渠道。
+        # 程序预下载和持锁后的游戏预更新共用现有准备入口。
         prefetch_check=MaaEndExpander.check_prefetch,
         # 账号页沿用宿主通用 /api/scripts/backup/*，由声明找到备份池。
         restore_pools=tuple(RESTORE_POOLS),

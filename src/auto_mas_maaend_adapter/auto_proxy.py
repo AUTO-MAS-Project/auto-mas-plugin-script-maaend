@@ -154,6 +154,15 @@ _MXU_TASKS_COMPLETED = re.compile(
 )
 
 
+class UnsupportedLauncherPlugin(ValueError):
+    """旧版游戏插件没有所选渠道的启动入口。"""
+
+
+def _bound_client(device) -> Path | None:
+    """设备在订阅加锁前已将当前安装位置写回绑定的游戏配置。"""
+    return device.control.config.info.path if device is not None else None
+
+
 def _pc_client(expected: Path | None):
     """MXU 不能按 PID 连接，绑定和原生启动均须排除同名目标。"""
     from auto_mas_core.host.utils_common_process_operations import (
@@ -222,6 +231,29 @@ def _load_json_dict(value: object) -> dict[str, object]:
         if isinstance(data, dict):
             return data
     return {}
+
+
+def daily_limit_reached(task, config, account, now: datetime) -> bool:
+    """只读判断队列当日次数，提前准备时不重置账号数据。"""
+    limit = config.run.proxy_times_limit
+    return (
+        task.is_queue_task
+        and limit > 0
+        and account.data.last_proxy_date.date() == now.date()
+        and account.data.proxy_times >= limit
+    )
+
+
+def daily_task_records(account: MaaEndUserConfig) -> dict[str, str]:
+    raw_records = _load_json_dict(account.data.period_task_records)
+    daily_records = raw_records.get("daily", {})
+    if not isinstance(daily_records, dict):
+        return {}
+    return {
+        str(task_name): str(period_key)
+        for task_name, period_key in daily_records.items()
+        if str(task_name).strip() and str(period_key).strip()
+    }
 
 
 def _load_json_list(value: object) -> list[str]:
@@ -706,10 +738,17 @@ class AutoProxyTask(AutoProxyWorker):
         if not self.device:
             raise ValueError("未绑定终末地客户端")
         entry = self.device.control.config
-        if not compatible(self.script_config.game_settings.controller_type, entry):
+        if not compatible(
+            self.script_config.game_settings.controller_type,
+            entry,
+            self.device.device_uid,
+        ):
             raise ValueError("所选游戏设备与当前控制器不匹配")
+        if not hasattr(entry.info, "arknights_path") and entry.info.channel != "CN":
+            raise UnsupportedLauncherPlugin("请先升级鹰角插件，当前版本不支持所选渠道")
+        point(self, "start_game")
         await self.device.open()
-        expected = entry.info.path
+        expected = _bound_client(self.device)
         target = await asyncio.to_thread(_pc_client, expected)
         if not target:
             raise RuntimeError("启动入口已返回，当前会话未找到终末地客户端")
@@ -774,13 +813,8 @@ class AutoProxyTask(AutoProxyWorker):
         await self._reset_daily_proxy_state()
 
         # 单独运行脚本是用户主动指定的一次性运行，不受单日代理次数上限约束
-        if (
-            self.task_info.is_queue_task
-            and self.script_config.run.proxy_times_limit != 0
-            and (
-                self.cur_user_config.data.proxy_times
-                >= self.script_config.run.proxy_times_limit
-            )
+        if daily_limit_reached(
+            self.task_info, self.script_config, self.cur_user_config, self._plan_run_at
         ):
             await self._skip_account("今日代理次数已达上限, 跳过该账号")
             return None
@@ -864,10 +898,11 @@ class AutoProxyTask(AutoProxyWorker):
             )
         ):
             return await self._reject_account("MaaEnd 没有可执行任务，请检查任务配置")
-        if self.device is None and not await self.expander.bind_worker_device(self):
-            # 设备申请失败已在派发层记录，避免重复结算和通知。
-            self._skipped_reason = "设备申请失败"
-            return None
+        if self.device is None:
+            self._skipped_reason = await self.expander.bind_worker_device(self)
+            if self._skipped_reason is not None:
+                # 维护和设备申请失败已在派发层记录，避免重复结算和通知。
+                return None
         try:
             validate_device(self.script_config, self.cur_user_config, self.device)
         except ValueError as error:
@@ -960,17 +995,6 @@ class AutoProxyTask(AutoProxyWorker):
             *_load_json_list(self.effective_task.daily_once_tasks),
         }
 
-    def _daily_task_records(self) -> dict[str, str]:
-        raw_records = _load_json_dict(self.cur_user_config.data.period_task_records)
-        daily_records = raw_records.get("daily", {})
-        if not isinstance(daily_records, dict):
-            return {}
-        return {
-            str(task_name): str(period_key)
-            for task_name, period_key in daily_records.items()
-            if str(task_name).strip() and str(period_key).strip()
-        }
-
     def _daily_once_task_done(self, task_name: object) -> bool:
         """判断任务是否已在当天正常完成。"""
 
@@ -978,7 +1002,7 @@ class AutoProxyTask(AutoProxyWorker):
         selected_tasks = self._daily_once_task_names()
         if name not in selected_tasks:
             return False
-        return self._daily_task_records().get(name) == self.curdate
+        return daily_task_records(self.cur_user_config).get(name) == self.curdate
 
     def _quick_sanity_task_enabled(self, task_name: str) -> bool:
         """分别读取协议空间与基质开关，轮换计划只影响对应任务。"""
@@ -1007,7 +1031,7 @@ class AutoProxyTask(AutoProxyWorker):
             return
 
         records_data = _load_json_dict(self.cur_user_config.data.period_task_records)
-        records = self._daily_task_records()
+        records = daily_task_records(self.cur_user_config)
         changed = False
         for task_name in completed_task_names:
             keys = {str(task_name)}
@@ -1041,6 +1065,20 @@ class AutoProxyTask(AutoProxyWorker):
 
         if self._skipped_reason is not None:
             return
+
+        from .config.binding import PC
+
+        if (
+            self.device is not None
+            and self.script_config.game_settings.controller_type == PC
+        ):
+            error = await self.expander.device_updates.ensure(
+                self.script_info, self.device
+            )
+            if error:
+                await self.cur_user_item.set_state(status="异常")
+                await self._reject_account(error)
+                raise RuntimeError(error)
 
         self.maaend_process_manager = ProcessManager()
         self.wait_event = asyncio.Event()
@@ -1592,6 +1630,12 @@ class AutoProxyTask(AutoProxyWorker):
                         self.emulator_info = await self.device.control.device_info(
                             self.device.device_uid
                         )
+            except UnsupportedLauncherPlugin as error:
+                # 尚未发出启动请求。只把本地生成的升级提示写入本账号历史。
+                self.game_start_attempted = self.device_close_pending = False
+                self.retryable = False
+                await self.handle_pre_maaend_error(str(error), kill_game=False)
+                break
             except Exception as e:
                 await self.handle_pre_maaend_error(
                     error_title,
@@ -2921,7 +2965,7 @@ class AutoProxyTask(AutoProxyWorker):
     async def _failure_window_handle(self) -> int | None:
         if self.script_config.game_settings.controller_type != "Win32-Front":
             return None
-        expected = self.device.control.config.info.path if self.device else None
+        expected = _bound_client(self.device)
         target = await asyncio.to_thread(_pc_client, expected)
         if target is None:
             return None

@@ -166,7 +166,7 @@ async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
     script_ui = config_editor_context(script)
     assert script_ui.blocks is not None
     assert script_ui.blocks[1].mount == frontend.surface_mount(name=NAME, page="game")
-    assert script_ui.blocks[1].fallbackGroups == ["game_settings", "game"]
+    assert script_ui.blocks[1].fallbackGroups == ["game_settings", "game", "selection"]
     assert not script_ui.frontendSurfaces
     hints = script._get_ui_hints()
     assert "Game" not in hints
@@ -198,8 +198,13 @@ async def test_editor_blocks_and_scoped_routes(monkeypatch, isolated_host):
     assert not any(hint["field"] == "server" for hint in user._get_ui_hints()["info"])
     script.game_settings.controller_type = "Win32-Front"
     await script.commit()
+    assert not any(hint["field"] == "server" for hint in user._get_ui_hints()["info"])
+    script.game_settings.controller_type = "ADB"
+    await script.commit()
     assert any(hint["field"] == "server" for hint in user._get_ui_hints()["info"])
     assert user.info.server == resource_before
+    script.game_settings.controller_type = "Win32-Front"
+    await script.commit()
 
     prefix = f"/api/plugin/{NAME}"
     async with AsyncClient(
