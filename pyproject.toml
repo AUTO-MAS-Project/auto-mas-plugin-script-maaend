@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "auto-mas-maaend-adapter"
-version = "2.0.4"
+version = "2.0.5"
 description = "MaaEnd specialized script adapter for AUTO-MAS"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -15,7 +15,7 @@ keywords = ["auto-mas-plugin", "auto-mas-id:maaend_adapter"]
 dependencies = [
   # b5 起 L3 可复用显式同设备。
   "auto-mas-core>=5.10.0b5,<5.11",
-  "auto-mas-maafw-interface==0.5.4",
+  "auto-mas-maafw-interface==0.5.5",
 ]
 
 [project.urls]
